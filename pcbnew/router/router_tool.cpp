@@ -2299,6 +2299,10 @@ bool ROUTER_TOOL::CanInlineDrag( int aDragMode )
     {
         return true;
     }
+    else if( selection.CountType( PCB_VIA_T ) == (size_t) selection.Size() )
+    {
+        return true;
+    }
 
     return false;
 }
