@@ -43,7 +43,9 @@
 #include <vector>
 #include <array>
 
+#include <atomic>
 #include <clipper2/clipper.h>
+#include <geometry/poly_rect_clipper.h>
 #include <geometry/geometry_utils.h>
 #include <geometry/polygon_triangulation.h>
 #include <geometry/seg.h>                    // for SEG, OPT_VECTOR2I
@@ -3214,7 +3216,7 @@ static SHAPE_POLY_SET partitionPolyIntoRegularCellGrid( const SHAPE_POLY_SET& aP
 
 void SHAPE_POLY_SET::cacheTriangulation( bool aPartition, bool aSimplify,
                                          std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>* aHintData,
-                                         bool aFractured )
+                                         bool aFractured, const PARALLEL_FOR* aParallelFor )
 {
     // if( m_triangulationValid && m_hashValid && m_hash == checksum() )
     //     return;
@@ -3328,10 +3330,67 @@ void SHAPE_POLY_SET::cacheTriangulation( bool aPartition, bool aSimplify,
                         return triangulate( partitions, ii, m_triangulatedPolys, aHintData );
                     };
 
+            // The same grid, but with each cell cut out of the outline on its own, which takes
+            // far less than intersecting the whole outline with the whole grid, and lets the
+            // cells be fractured and triangulated independently of each other.
+            auto triangulateCells =
+                    [&]()
+                    {
+                        const int cellSize = 1e7;
+                        BOX2I     bb = Outline( ii ).BBox();
+                        int       nx = bb.GetWidth() / cellSize + 1;
+                        int       ny = bb.GetHeight() / cellSize + 1;
+
+                        POLY_RECT_CLIPPER clipper( SHAPE_POLY_SET( Outline( ii ) ) );
+                        std::atomic<bool> failed( false );
+
+                        std::vector<std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>> cells( nx * ny );
+
+                        ( *aParallelFor )( nx * ny,
+                                [&]( int aCell )
+                                {
+                                    VECTOR2I origin( bb.GetX() + ( aCell % nx ) * cellSize,
+                                                     bb.GetY() + ( aCell / nx ) * cellSize );
+
+                                    SHAPE_POLY_SET cell = clipper.Clip( BOX2I( origin, VECTOR2I( cellSize, cellSize ) ) );
+
+                                    if( cell.OutlineCount() == 0 )
+                                        return;
+
+                                    cell.Fracture();
+
+                                    if( cell.OutlineCount() > 0 && !triangulate( cell, ii, cells[aCell], nullptr ) )
+                                        failed = true;
+                                } );
+
+                        if( failed )
+                            return false;
+
+                        for( std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>& cell : cells )
+                        {
+                            for( std::unique_ptr<TRIANGULATED_POLYGON>& tri : cell )
+                            {
+                                if( tri->GetTriangleCount() > 0 )
+                                    m_triangulatedPolys.push_back( std::move( tri ) );
+                            }
+                        }
+
+                        return true;
+                    };
+
             const size_t triangulatedBefore = m_triangulatedPolys.size();
             bool         ok = false;
 
-            if( aFractured && HoleCount( ii ) == 0 )
+            if( aFractured && aParallelFor && *aParallelFor && HoleCount( ii ) == 0
+                    && Outline( ii ).ArcCount() == 0 && Outline( ii ).PointCount() > 5000 )
+            {
+                ok = triangulateCells();
+
+                if( !ok )
+                    m_triangulatedPolys.resize( triangulatedBefore );
+            }
+
+            if( !ok && aFractured && HoleCount( ii ) == 0 )
             {
                 ok = triangulateOutline( true );
 

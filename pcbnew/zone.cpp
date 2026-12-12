@@ -41,6 +41,7 @@
 #include <properties/property_mgr.h>
 #include <settings/color_settings.h>
 #include <settings/settings_manager.h>
+#include <thread_pool.h>
 #include <trigo.h>
 #include <i18n_utility.h>
 #include <mutex>
@@ -1452,7 +1453,7 @@ void ZONE::CacheTriangulation( PCB_LAYER_ID aLayer )
 
         // Fills are always fractured
         for( auto& [ layer, poly ] : m_FilledPolysList )
-            poly->CacheFracturedTriangulation();
+            poly->CacheFracturedTriangulationParallel( ParallelForIdle );
 
         m_Poly->CacheTriangulation( false );
     }
@@ -1473,7 +1474,7 @@ void ZONE::CacheTriangulation( PCB_LAYER_ID aLayer )
         }
 
         if( poly )
-            poly->CacheFracturedTriangulation();
+            poly->CacheFracturedTriangulationParallel( ParallelForIdle );
     }
 }
 
