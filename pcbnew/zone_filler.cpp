@@ -613,6 +613,7 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
     // Keyed on knockout geometry only; valid for this fill's passes (pre-knockout fill is rebuilt
     // below).
     m_refillResultCache.clear();
+    m_tiledFills.clear();
     m_preHatchSolidFillCache.clear();
     m_sameNetApronCache.clear();
 
@@ -1114,6 +1115,33 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
                                      } );
                 }
             };
+
+    // A fill mostly looks at the board, and only at the end at the fills of the zones that
+    // go before it.  Get the first part done for all the zones at once, so that the chains of
+    // zones waiting for each other only have the last part left to do.
+    if( ADVANCED_CFG::GetCfg().m_ZoneFillTiled && ADVANCED_CFG::GetCfg().m_ZoneFillIterativeRefill
+            && !m_debugZoneFiller )
+    {
+        auto prepare_lambda =
+                [&]( std::pair<ZONE*, PCB_LAYER_ID> aFillItem ) -> int
+                {
+                    if( m_progressReporter && m_progressReporter->IsCancelled() )
+                        return 0;
+
+                    SHAPE_POLY_SET fillPolys;
+
+                    fillSingleZone( aFillItem.first, aFillItem.second, fillPolys, true );
+                    return 0;
+                };
+
+        auto nothing_to_tesselate =
+                []( std::pair<ZONE*, PCB_LAYER_ID> ) -> int
+                {
+                    return 0;
+                };
+
+        run_fill_waves( toFill, prepare_lambda, nothing_to_tesselate, fill_item_dependency, false );
+    }
 
     run_fill_waves( toFill, fill_lambda, tesselate_lambda, fill_item_dependency, true );
 
@@ -2319,7 +2347,7 @@ void ZONE_FILLER::knockoutThermalReliefs( const ZONE* aZone, PCB_LAYER_ID aLayer
 void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLayer,
                                              const std::vector<PAD*>& aNoConnectionPads,
                                              SHAPE_POLY_SET& aHoles,
-                                             bool aIncludeZoneClearances )
+                                             bool aIncludeZoneClearances, bool aSimplify )
 {
     BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
     long                   ticker = 0;
@@ -2807,7 +2835,8 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
         }
     }
 
-    aHoles.Simplify();
+    if( aSimplify )
+        aHoles.Simplify();
 }
 
 
@@ -2874,7 +2903,7 @@ void ZONE_FILLER::buildDifferentNetZoneClearances( const ZONE* aZone, PCB_LAYER_
  * Removes the outlines of higher-proirity zones with the same net.  These zones should be
  * in charge of the fill parameters within their own outlines.
  */
-void ZONE_FILLER::subtractHigherPriorityZones( const ZONE* aZone, PCB_LAYER_ID aLayer,
+bool ZONE_FILLER::subtractHigherPriorityZones( const ZONE* aZone, PCB_LAYER_ID aLayer,
                                                 SHAPE_POLY_SET& aRawFill )
 {
     BOX2I          zoneBBox = aZone->GetBoundingBox();
@@ -2904,8 +2933,11 @@ void ZONE_FILLER::subtractHigherPriorityZones( const ZONE* aZone, PCB_LAYER_ID a
                     collectZoneOutline( otherZone );
             } );
 
-    if( knockouts.OutlineCount() > 0 )
-        aRawFill.BooleanSubtract( knockouts );
+    if( knockouts.OutlineCount() == 0 )
+        return false;
+
+    aRawFill.BooleanSubtract( knockouts );
+    return true;
 }
 
 
@@ -3052,6 +3084,562 @@ void ZONE_FILLER::pruneMinWidth( const ZONE* aZone, SHAPE_POLY_SET& aFillPolys,
 }
 
 
+struct ZONE_FILLER::TILED_FILL
+{
+    BOX2I bbox;
+    int   tile = 0;
+    int   nx = 1;
+    int   ny = 1;
+
+    /// How far the minimum width pruning looks
+    int   reach = 0;
+
+    /// The fill before the fills of other zones are taken out, within reach of each tile
+    std::vector<SHAPE_POLY_SET> preKnockout;
+
+    /// The band that an abutting zone of the same net pours into (issue 23790)
+    SHAPE_POLY_SET                     apron;
+    std::unique_ptr<POLY_RECT_CLIPPER> apronClipper;
+
+    /// The fill in each tile, and what was taken out of it to get there
+    std::vector<SHAPE_POLY_SET> result;
+    std::vector<HASH_128>       knockoutHash;
+    std::vector<char>           resultValid;
+
+    /// The fill as a whole, for when nothing changes
+    SHAPE_POLY_SET fill;
+    HASH_128       sameNetHash;
+    bool           fillValid = false;
+
+    int  Count() const { return nx * ny; }
+    bool Single() const { return nx * ny == 1; }
+
+    BOX2I Core( int aIdx ) const
+    {
+        return BOX2I( VECTOR2I( bbox.GetX() + ( aIdx % nx ) * tile, bbox.GetY() + ( aIdx / nx ) * tile ),
+                      VECTOR2I( tile, tile ) );
+    }
+
+    /// Calls \a aFunc for the tiles that \a aBox comes within \a aMargin of
+    template <typename FUNC>
+    void ForTiles( const BOX2I& aBox, int aMargin, FUNC&& aFunc ) const
+    {
+        if( Single() )
+        {
+            aFunc( 0 );
+            return;
+        }
+
+        int64_t left = (int64_t) aBox.GetX() - aMargin - bbox.GetX();
+        int64_t right = (int64_t) aBox.GetRight() + aMargin - bbox.GetX();
+        int64_t top = (int64_t) aBox.GetY() - aMargin - bbox.GetY();
+        int64_t bottom = (int64_t) aBox.GetBottom() + aMargin - bbox.GetY();
+
+        if( right < 0 || bottom < 0 || left > (int64_t) nx * tile || top > (int64_t) ny * tile )
+            return;
+
+        int x0 = (int) std::clamp<int64_t>( left / tile, 0, nx - 1 );
+        int x1 = (int) std::clamp<int64_t>( right / tile, 0, nx - 1 );
+        int y0 = (int) std::clamp<int64_t>( top / tile, 0, ny - 1 );
+        int y1 = (int) std::clamp<int64_t>( bottom / tile, 0, ny - 1 );
+
+        for( int y = y0; y <= y1; ++y )
+        {
+            for( int x = x0; x <= x1; ++x )
+                aFunc( y * nx + x );
+        }
+    }
+};
+
+
+static SHAPE_POLY_SET boxPolygon( const BOX2I& aBox )
+{
+    SHAPE_POLY_SET poly;
+
+    poly.NewOutline();
+    poly.Append( aBox.GetX(), aBox.GetY() );
+    poly.Append( aBox.GetRight(), aBox.GetY() );
+    poly.Append( aBox.GetRight(), aBox.GetBottom() );
+    poly.Append( aBox.GetX(), aBox.GetBottom() );
+
+    return poly;
+}
+
+
+static void hashPolygon( MMH3_HASH& aHash, const SHAPE_POLY_SET::POLYGON& aPolygon )
+{
+    for( const SHAPE_LINE_CHAIN& chain : aPolygon )
+    {
+        const std::vector<VECTOR2I>& points = chain.CPoints();
+
+        aHash.add( (int32_t) points.size() );
+        aHash.addData( reinterpret_cast<const uint8_t*>( points.data() ),
+                       points.size() * sizeof( VECTOR2I ) );
+    }
+}
+
+
+std::shared_ptr<ZONE_FILLER::TILED_FILL>
+ZONE_FILLER::buildTiledFill( const ZONE* aZone, PCB_LAYER_ID aLayer, const SHAPE_POLY_SET& aOutline,
+                             const SHAPE_POLY_SET& aClearanceHoles, const SHAPE_POLY_SET& aLateHoles,
+                             const SHAPE_POLY_SET& aSmoothedOutline,
+                             const SHAPE_POLY_SET& aMaxExtents )
+{
+    const int minThickness = aZone->GetMinThickness();
+    const int half_min_width = minThickness / 2;
+    const int epsilon = pcbIUScale.mmToIU( 0.001 );
+
+    // Polygon clipping and offsetting take longer per vertex the larger the polygon is, as
+    // every edge a scanline crosses is revisited at each vertex, and they run on one thread.
+    // Deflating, bridging what lies within the minimum width and inflating again looks no
+    // further than twice the minimum width, so a tile gets the same copper when it is worked
+    // out with that much around it, and all the tiles can be worked on at once.
+    const int verticesPerTile = 1500;
+    const int maxTiles = 512;
+
+    std::shared_ptr<TILED_FILL> state = std::make_shared<TILED_FILL>();
+    TILED_FILL&                 st = *state;
+
+    st.reach = 3 * minThickness;
+    st.bbox = aOutline.BBox();
+
+    int64_t width = st.bbox.GetWidth();
+    int64_t height = st.bbox.GetHeight();
+    int     wanted = std::clamp( ( aClearanceHoles.FullPointCount() + aOutline.FullPointCount() )
+                                         / verticesPerTile, 1, maxTiles );
+
+    st.tile = std::max( KiROUND( std::sqrt( (double) width * height / wanted ) ), 8 * st.reach );
+    st.nx = (int) ( ( width + st.tile - 1 ) / st.tile );
+    st.ny = (int) ( ( height + st.tile - 1 ) / st.tile );
+
+    if( st.nx * st.ny < 4 )
+    {
+        st.nx = 1;
+        st.ny = 1;
+    }
+
+    const int  count = st.Count();
+    const bool single = st.Single();
+
+    st.preKnockout.resize( count );
+    st.result.resize( count );
+    st.knockoutHash.resize( count );
+    st.resultValid.assign( count, 0 );
+
+    std::vector<std::vector<int>> holes( count );
+    std::vector<std::vector<int>> lateHoles( count );
+
+    for( int ii = 0; ii < aClearanceHoles.OutlineCount(); ++ii )
+    {
+        st.ForTiles( aClearanceHoles.COutline( ii ).BBox(), 2 * st.reach,
+                     [&]( int aTile )
+                     {
+                         holes[aTile].push_back( ii );
+                     } );
+    }
+
+    for( int ii = 0; ii < aLateHoles.OutlineCount(); ++ii )
+    {
+        st.ForTiles( aLateHoles.COutline( ii ).BBox(), 2 * st.reach,
+                     [&]( int aTile )
+                     {
+                         lateHoles[aTile].push_back( ii );
+                     } );
+    }
+
+    POLY_RECT_CLIPPER outlineClipper( aOutline );
+    POLY_RECT_CLIPPER extentsClipper( aMaxExtents );
+
+    auto fillTile =
+            [&]( int aTile )
+            {
+                if( m_progressReporter && m_progressReporter->IsCancelled() )
+                    return;
+
+                BOX2I          near = st.Core( aTile ).GetInflated( st.reach );
+                BOX2I          far = st.Core( aTile ).GetInflated( 2 * st.reach );
+                SHAPE_POLY_SET fill = single ? aOutline.CloneDropTriangulation()
+                                             : outlineClipper.Clip( far );
+
+                if( fill.OutlineCount() == 0 )
+                    return;
+
+                SHAPE_POLY_SET knockouts;
+
+                for( int idx : holes[aTile] )
+                    knockouts.AddPolygon( aClearanceHoles.CPolygon( idx ) );
+
+                knockouts.Simplify();
+                fill.BooleanSubtract( knockouts );
+
+                // Features which are min_width should survive pruning; features that are *less*
+                // than min_width should not.  Therefore we subtract epsilon from the min_width
+                // when deflating/inflating.
+                fill.Deflate( half_min_width - epsilon, CORNER_STRATEGY::CHAMFER_ALL_CORNERS,
+                              m_maxError );
+
+                // Min-thickness is the web thickness.  On the other hand, a blob min-thickness
+                // by min-thickness is not useful.  Since there's no obvious definition of web
+                // vs. blob, we arbitrarily choose "at least 2X min-thickness on one axis".
+                // (Since we're doing this during the deflated state, that means we test for "at
+                // least min-thickness".)
+                dropSmallPolygons( fill, minThickness );
+
+                // Connect nearby polygons with zero-width lines in order to ensure correct
+                // re-inflation.
+                fill.Fracture();
+                connect_nearby_polys( fill, minThickness );
+
+                fill.Inflate( half_min_width - epsilon, CORNER_STRATEGY::ROUND_ALL_CORNERS,
+                              m_maxError, true );
+
+                // Ensure additive changes (thermal stubs and inflating acute corners) do not
+                // add copper outside the zone boundary or inside the clearance holes
+                fill.BooleanIntersection( single ? aMaxExtents : extentsClipper.Clip( far ) );
+
+                for( int idx : lateHoles[aTile] )
+                    knockouts.AddPolygon( aLateHoles.CPolygon( idx ) );
+
+                fill.BooleanSubtract( knockouts );
+
+                if( !single )
+                    fill.BooleanIntersection( boxPolygon( near ) );
+
+                st.preKnockout[aTile] = std::move( fill );
+            };
+
+    if( single )
+        fillTile( 0 );
+    else
+        ParallelForIdle( count, fillTile );
+
+    // The band the aMaxExtents trim took away but an abutting same-net zone still pours into
+    // (issue 23790)
+    st.apron = aSmoothedOutline.CloneDropTriangulation();
+    st.apron.BooleanSubtract( aMaxExtents );
+
+    if( st.apron.OutlineCount() > 0 )
+    {
+        SHAPE_POLY_SET knockouts = aClearanceHoles.CloneDropTriangulation();
+
+        knockouts.Append( aLateHoles );
+        st.apron.BooleanSubtract( knockouts );
+    }
+
+    if( st.apron.OutlineCount() > 0 && !single )
+        st.apronClipper = std::make_unique<POLY_RECT_CLIPPER>( st.apron );
+
+    return state;
+}
+
+
+bool ZONE_FILLER::finishTiledFill( const ZONE* aZone, PCB_LAYER_ID aLayer, TILED_FILL& aState,
+                                   const FillSnapshot* aSnapshot, bool aInitial,
+                                   SHAPE_POLY_SET& aFillPolys )
+{
+    // A fill of a higher priority zone on another net, and how far to stay away from it
+    struct KNOCKOUT
+    {
+        const SHAPE_POLY_SET*           fill;
+        std::shared_ptr<SHAPE_POLY_SET> liveFill;
+        int                             clearance;
+
+        /// The outlines that are too large to offset as a whole for every tile they are in
+        std::map<int, std::unique_ptr<POLY_RECT_CLIPPER>> clippers;
+    };
+
+    // An outline of one of them
+    struct KNOCKOUT_REF
+    {
+        int knockout;
+        int outline;
+    };
+
+    const int largeOutline = 500;
+
+    TILED_FILL&            st = aState;
+    BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+    int                    extra_margin = pcbIUScale.mmToIU( ADVANCED_CFG::GetCfg().m_ExtraClearance );
+    BOX2I                  zoneBBox = aZone->GetBoundingBox();
+
+    zoneBBox.Inflate( m_worstClearance + extra_margin );
+
+    auto evalRulesForItems =
+            [&bds]( DRC_CONSTRAINT_T aConstraint, const BOARD_ITEM* a, const BOARD_ITEM* b,
+                    PCB_LAYER_ID aEvalLayer ) -> int
+            {
+                DRC_CONSTRAINT c = bds.m_DRCEngine->EvalRules( aConstraint, a, b, aEvalLayer );
+
+                if( c.IsNull() )
+                    return -1;
+                else
+                    return c.GetValue().Min();
+            };
+
+    std::deque<KNOCKOUT> knockouts;
+    SHAPE_POLY_SET       sameNetKnockouts;
+
+    auto collectZoneKnockout =
+            [&]( ZONE* otherZone )
+            {
+                if( otherZone == aZone || otherZone->GetIsRuleArea() )
+                    return;
+
+                if( !otherZone->GetLayerSet().test( aLayer ) )
+                    return;
+
+                if( otherZone->IsTeardropArea() && otherZone->SameNet( aZone ) )
+                    return;
+
+                if( !otherZone->HigherPriority( aZone ) )
+                    return;
+
+                // Every reader of another zone's fill gates on the same predicate; same-net
+                // fills are subtracted un-inflated, so a plain bbox test suffices.
+                if( otherZone->SameNet( aZone ) )
+                {
+                    // The first fill gives these zones their outline, further down
+                    if( aInitial || !otherZone->GetBoundingBox().Intersects( zoneBBox ) )
+                        return;
+                }
+                else if( !zoneKnockoutMayInteract( aZone, otherZone ) )
+                {
+                    return;
+                }
+
+                // The snapshot ensures all parallel tasks in a wave read a consistent pre-wave
+                // state so no task can block another by writing a larger fill first.
+                KNOCKOUT knockout;
+
+                knockout.fill = nullptr;
+                knockout.clearance = 0;
+
+                if( aSnapshot )
+                {
+                    auto it = aSnapshot->find( { static_cast<const ZONE*>( otherZone ), aLayer } );
+
+                    if( it == aSnapshot->end() )
+                        return;
+
+                    knockout.fill = &it->second;
+                }
+                else
+                {
+                    if( !otherZone->HasFilledPolysForLayer( aLayer ) )
+                        return;
+
+                    knockout.liveFill = otherZone->GetFilledPolysList( aLayer );
+                    knockout.fill = knockout.liveFill.get();
+                }
+
+                if( !knockout.fill || knockout.fill->OutlineCount() == 0 )
+                    return;
+
+                if( otherZone->SameNet( aZone ) )
+                {
+                    // Equal priorities tie-break on UUID in HigherPriority(). The initial fill
+                    // only gives strictly-higher zones their outline.
+                    bool ownsOutline = otherZone->GetFillMode() == ZONE_FILL_MODE::HATCH_PATTERN
+                                       && otherZone->GetAssignedPriority() > aZone->GetAssignedPriority();
+
+                    if( ownsOutline )
+                        appendZoneOutlineWithoutArcs( otherZone, sameNetKnockouts );
+                    else
+                        sameNetKnockouts.Append( *knockout.fill );
+
+                    return;
+                }
+
+                int gap = std::max( 0, evalRulesForItems( PHYSICAL_CLEARANCE_CONSTRAINT, aZone,
+                                                          otherZone, aLayer ) );
+
+                gap = std::max( gap, evalRulesForItems( CLEARANCE_CONSTRAINT, aZone, otherZone,
+                                                        aLayer ) );
+
+                // Negative clearance permits zones to short
+                if( gap < 0 )
+                    return;
+
+                // The margins keep the polygon approximation error from eating into the
+                // clearance (issue 23053)
+                knockout.clearance = gap + extra_margin + m_maxError;
+                knockouts.push_back( std::move( knockout ) );
+            };
+
+    forEachBoardAndFootprintZone( m_board, collectZoneKnockout );
+
+    const int  count = st.Count();
+    const bool single = st.Single();
+
+    std::vector<std::vector<KNOCKOUT_REF>> refs( count );
+
+    for( int ii = 0; ii < (int) knockouts.size(); ++ii )
+    {
+        KNOCKOUT& knockout = knockouts[ii];
+
+        for( int jj = 0; jj < knockout.fill->OutlineCount(); ++jj )
+        {
+            const SHAPE_LINE_CHAIN& outline = knockout.fill->COutline( jj );
+
+            if( !single && outline.PointCount() > largeOutline )
+            {
+                SHAPE_POLY_SET polygon;
+
+                polygon.AddPolygon( knockout.fill->CPolygon( jj ) );
+                knockout.clippers[jj] = std::make_unique<POLY_RECT_CLIPPER>( polygon );
+            }
+
+            st.ForTiles( outline.BBox(), knockout.clearance + st.reach,
+                         [&]( int aTile )
+                         {
+                             refs[aTile].push_back( { ii, jj } );
+                         } );
+        }
+    }
+
+    std::atomic<bool> changed( false );
+
+    auto finishTile =
+            [&]( int aTile )
+            {
+                if( m_progressReporter && m_progressReporter->IsCancelled() )
+                    return;
+
+                BOX2I core = st.Core( aTile );
+                BOX2I near = core.GetInflated( st.reach );
+
+                // What has to stay clear in this tile, and a hash to tell when it changes
+                std::vector<SHAPE_POLY_SET> pieces;
+                MMH3_HASH                   hash( 0x7A11ED );
+
+                pieces.reserve( refs[aTile].size() );
+
+                for( const KNOCKOUT_REF& ref : refs[aTile] )
+                {
+                    const KNOCKOUT& knockout = knockouts[ref.knockout];
+                    auto            clipper = knockout.clippers.find( ref.outline );
+                    SHAPE_POLY_SET  piece;
+
+                    if( clipper != knockout.clippers.end() )
+                        piece = clipper->second->Clip( near.GetInflated( knockout.clearance + m_maxError ) );
+                    else
+                        piece.AddPolygon( knockout.fill->CPolygon( ref.outline ) );
+
+                    if( piece.OutlineCount() == 0 )
+                        continue;
+
+                    hash.add( (int32_t) knockout.clearance );
+
+                    for( int ii = 0; ii < piece.OutlineCount(); ++ii )
+                        hashPolygon( hash, piece.CPolygon( ii ) );
+
+                    piece.Inflate( knockout.clearance, CORNER_STRATEGY::ROUND_ALL_CORNERS, m_maxError );
+                    pieces.push_back( std::move( piece ) );
+                }
+
+                HASH_128 knockoutHash = hash.digest();
+
+                if( st.resultValid[aTile] && st.knockoutHash[aTile] == knockoutHash )
+                    return;
+
+                changed = true;
+
+                SHAPE_POLY_SET fill = st.preKnockout[aTile].CloneDropTriangulation();
+
+                // Pruning again only matters where copper was taken away
+                if( !pieces.empty() && fill.OutlineCount() > 0 )
+                {
+                    SHAPE_POLY_SET holes;
+
+                    for( const SHAPE_POLY_SET& piece : pieces )
+                        holes.Append( piece );
+
+                    fill.BooleanSubtract( holes );
+
+                    // The fill was trimmed to the zone outline, so the prune needs the apron
+                    // to stand in for the overlap with abutting same-net zones and keep the
+                    // deflate/inflate cycle from carving divots at their shared boundaries.
+                    // The apron may only buffer where copper can still go, so it takes the
+                    // same knockouts.
+                    SHAPE_POLY_SET apron;
+
+                    if( st.apronClipper )
+                        apron = st.apronClipper->Clip( near );
+                    else if( single )
+                        apron = st.apron.CloneDropTriangulation();
+
+                    if( apron.OutlineCount() > 0 )
+                        apron.BooleanSubtract( holes );
+
+                    pruneMinWidth( aZone, fill, apron );
+                }
+
+                if( !single )
+                    fill.BooleanIntersection( boxPolygon( core ) );
+
+                st.result[aTile] = std::move( fill );
+                st.knockoutHash[aTile] = knockoutHash;
+                st.resultValid[aTile] = 1;
+            };
+
+    if( single )
+        finishTile( 0 );
+    else
+        ParallelForIdle( count, finishTile );
+
+    if( m_progressReporter && m_progressReporter->IsCancelled() )
+        return false;
+
+    HASH_128 sameNetHash = sameNetKnockouts.GetHash();
+
+    if( !changed && st.fillValid && st.sameNetHash == sameNetHash )
+    {
+        aFillPolys = st.fill;
+        return true;
+    }
+
+    // The tiles share their borders, which stitching dissolves again
+    if( single )
+    {
+        aFillPolys = st.result[0];
+    }
+    else
+    {
+        std::vector<BOX2I> cores( count );
+
+        for( int ii = 0; ii < count; ++ii )
+            cores[ii] = st.Core( ii );
+
+        aFillPolys = POLY_RECT_CLIPPER::Stitch( st.result, cores );
+    }
+
+    // Lastly give any same-net but higher-priority zones control over their own area.
+    bool sameNetSubtracted = false;
+
+    if( aInitial )
+    {
+        sameNetSubtracted = subtractHigherPriorityZones( aZone, aLayer, aFillPolys );
+    }
+    else if( sameNetKnockouts.OutlineCount() > 0 )
+    {
+        aFillPolys.BooleanSubtract( sameNetKnockouts );
+        sameNetSubtracted = true;
+    }
+
+    dropSubResolutionOutlines( aFillPolys, m_maxError );
+
+    // What comes out of the stitching has no overlaps left to resolve
+    aFillPolys.Fracture( single || sameNetSubtracted );
+
+    // The first fill goes by the outlines of the same-net zones, which no refill does
+    st.fill = aFillPolys;
+    st.sameNetHash = sameNetHash;
+    st.fillValid = !( aInitial && sameNetSubtracted );
+
+    return true;
+}
+
+
 #define DUMP_POLYS_TO_COPPER_LAYER( a, b, c ) \
     { if( m_debugZoneFiller && aDebugLayer == b ) \
         { \
@@ -3072,7 +3660,8 @@ void ZONE_FILLER::pruneMinWidth( const ZONE* aZone, SHAPE_POLY_SET& aFillPolys,
  */
 bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LAYER_ID aDebugLayer,
                                   const SHAPE_POLY_SET& aSmoothedOutline,
-                                  const SHAPE_POLY_SET& aMaxExtents, SHAPE_POLY_SET& aFillPolys )
+                                  const SHAPE_POLY_SET& aMaxExtents, SHAPE_POLY_SET& aFillPolys,
+                                  bool aPrepareOnly )
 {
     // m_maxError is initialized in the constructor. Don't reassign here to avoid data races
     // when multiple threads call this function concurrently.
@@ -3096,6 +3685,20 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
     CORNER_STRATEGY fastCornerStrategy = CORNER_STRATEGY::CHAMFER_ALL_CORNERS;
     CORNER_STRATEGY cornerStrategy = CORNER_STRATEGY::ROUND_ALL_CORNERS;
 
+    // A solid fill is worked out tile by tile and in two steps, of which the first doesn't
+    // look at the fills of other zones and so doesn't have to wait for them.  The hatch
+    // pattern is laid out over the zone as a whole while the fill is deflated.
+    const bool canTile = ADVANCED_CFG::GetCfg().m_ZoneFillTiled
+                         && ADVANCED_CFG::GetCfg().m_ZoneFillIterativeRefill
+                         && aZone->GetFillMode() != ZONE_FILL_MODE::HATCH_PATTERN
+                         && !m_debugZoneFiller
+                         && half_min_width - epsilon > epsilon
+                         && aSmoothedOutline.ArcCount() == 0
+                         && aMaxExtents.ArcCount() == 0;
+
+    if( aPrepareOnly && !canTile )
+        return false;
+
     std::vector<BOARD_ITEM*>     thermalConnectionPads;
     std::vector<PAD*>            noConnectionPads;
     std::vector<BOARD_ITEM*>     solidConnectionItems;
@@ -3114,6 +3717,10 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
 
     knockoutThermalReliefs( aZone, aLayer, aFillPolys, thermalConnectionPads, noConnectionPads, solidConnectionItems );
     DUMP_POLYS_TO_COPPER_LAYER( aFillPolys, In2_Cu, wxT( "minus-thermal-reliefs" ) );
+
+    // Which thermal spokes to keep depends on the fills of the higher priority zones
+    if( aPrepareOnly && !thermalConnectionPads.empty() )
+        return false;
 
     if( m_progressReporter && m_progressReporter->IsCancelled() )
         return false;
@@ -3148,8 +3755,10 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
     // boundaries (issue 23515).
     const bool iterativeRefill = ADVANCED_CFG::GetCfg().m_ZoneFillIterativeRefill;
 
+    // The tiles each merge the holes around them, which is much less work than merging all
     buildCopperItemClearances( aZone, aLayer, noConnectionPads, clearanceHoles,
-                               !iterativeRefill /* include zone clearances only if not iterative */ );
+                               !iterativeRefill /* include zone clearances only if not iterative */,
+                               !canTile );
 
     if( iterativeRefill )
     {
@@ -3172,7 +3781,7 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
 
         forEachBoardAndFootprintZone( m_board, collectKeepoutHoles );
 
-        if( addedKeepoutHoles )
+        if( addedKeepoutHoles && !canTile )
             clearanceHoles.Simplify();
     }
 
@@ -3211,7 +3820,7 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
     // that point into areas that will be knocked out by higher-priority zones.
     SHAPE_POLY_SET zoneClearances;
 
-    if( iterativeRefill )
+    if( iterativeRefill && ( needTestAreas || !canTile ) )
     {
         buildDifferentNetZoneClearances( aZone, aLayer, zoneClearances );
 
@@ -3285,6 +3894,33 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
 
     if( m_progressReporter && m_progressReporter->IsCancelled() )
         return false;
+
+    if( canTile )
+    {
+        SHAPE_POLY_SET lateHoles;
+
+        for( BOARD_ITEM* item : thermalConnectionPads )
+        {
+            if( item->Type() == PCB_PAD_T )
+                addHoleKnockout( static_cast<PAD*>( item ), 0, lateHoles );
+        }
+
+        std::shared_ptr<TILED_FILL> state = buildTiledFill( aZone, aLayer, aFillPolys, clearanceHoles,
+                                                            lateHoles, aSmoothedOutline, aMaxExtents );
+
+        if( m_progressReporter && m_progressReporter->IsCancelled() )
+            return false;
+
+        {
+            std::lock_guard<std::mutex> lock( m_cacheMutex );
+            m_tiledFills[{ aZone, aLayer }] = state;
+        }
+
+        if( aPrepareOnly )
+            return true;
+
+        return finishTiledFill( aZone, aLayer, *state, nullptr, true, aFillPolys );
+    }
 
     aFillPolys.BooleanSubtract( clearanceHoles );
     DUMP_POLYS_TO_COPPER_LAYER( aFillPolys, In8_Cu, wxT( "after-spoke-trimming" ) );
@@ -3599,8 +4235,31 @@ bool ZONE_FILLER::fillNonCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer,
  * The solid areas can be more than one on copper layers, and do not have holes
  * ( holes are linked by overlapping segments to the main outline)
  */
-bool ZONE_FILLER::fillSingleZone( ZONE* aZone, PCB_LAYER_ID aLayer, SHAPE_POLY_SET& aFillPolys )
+bool ZONE_FILLER::fillSingleZone( ZONE* aZone, PCB_LAYER_ID aLayer, SHAPE_POLY_SET& aFillPolys,
+                                  bool aPrepareOnly )
 {
+    if( !aPrepareOnly )
+    {
+        // The first step may have been taken ahead of time
+        std::shared_ptr<TILED_FILL> state;
+
+        {
+            std::lock_guard<std::mutex> lock( m_cacheMutex );
+            auto                        it = m_tiledFills.find( { aZone, aLayer } );
+
+            if( it != m_tiledFills.end() )
+                state = it->second;
+        }
+
+        if( state )
+        {
+            if( finishTiledFill( aZone, aLayer, *state, nullptr, true, aFillPolys ) )
+                aZone->SetNeedRefill( false );
+
+            return true;
+        }
+    }
+
     SHAPE_POLY_SET* boardOutline = m_brdOutlinesValid ? &m_boardOutline : nullptr;
     SHAPE_POLY_SET  maxExtents;
     SHAPE_POLY_SET  smoothedPoly;
@@ -3620,10 +4279,13 @@ bool ZONE_FILLER::fillSingleZone( ZONE* aZone, PCB_LAYER_ID aLayer, SHAPE_POLY_S
 
     if( aZone->IsOnCopperLayer() )
     {
-        if( fillCopperZone( aZone, aLayer, debugLayer, smoothedPoly, maxExtents, aFillPolys ) )
+        if( fillCopperZone( aZone, aLayer, debugLayer, smoothedPoly, maxExtents, aFillPolys, aPrepareOnly )
+                && !aPrepareOnly )
+        {
             aZone->SetNeedRefill( false );
+        }
     }
-    else
+    else if( !aPrepareOnly )
     {
         if( fillNonCopperZone( aZone, aLayer, smoothedPoly, aFillPolys ) )
             aZone->SetNeedRefill( false );
@@ -4358,6 +5020,21 @@ bool ZONE_FILLER::refillZoneFromCache( ZONE* aZone, PCB_LAYER_ID aLayer, SHAPE_P
                                        const FillSnapshot* aSnapshot )
 {
     auto cacheKey = std::make_pair( static_cast<const ZONE*>( aZone ), aLayer );
+
+    {
+        std::shared_ptr<TILED_FILL> state;
+
+        {
+            std::lock_guard<std::mutex> lock( m_cacheMutex );
+            auto                        it = m_tiledFills.find( cacheKey );
+
+            if( it != m_tiledFills.end() )
+                state = it->second;
+        }
+
+        if( state )
+            return finishTiledFill( aZone, aLayer, *state, aSnapshot, false, aFillPolys );
+    }
 
     {
         std::lock_guard<std::mutex> lock( m_cacheMutex );
