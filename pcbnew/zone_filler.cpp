@@ -2943,8 +2943,17 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
     // Create a temporary zone that we can hit-test spoke-ends against.  It's only temporary
     // because the "real" subtract-clearance-holes has to be done after the spokes are added.
     static const bool USE_BBOX_CACHES = true;
-    SHAPE_POLY_SET testAreas = aFillPolys.CloneDropTriangulation();
-    testAreas.BooleanSubtract( clearanceHoles );
+
+    // The test areas are only there to tell which spokes reach copper, and building them means
+    // several passes over the whole fill, so don't bother for a zone without spokes.
+    const bool     needTestAreas = !thermalSpokes.empty() || m_debugZoneFiller;
+    SHAPE_POLY_SET testAreas;
+
+    if( needTestAreas )
+    {
+        testAreas = aFillPolys.CloneDropTriangulation();
+        testAreas.BooleanSubtract( clearanceHoles );
+    }
 
     // When iterative refill is enabled, zone-to-zone clearances are not included in
     // clearanceHoles (they're applied later to allow pre-knockout caching).  But we still
@@ -2956,14 +2965,14 @@ bool ZONE_FILLER::fillCopperZone( const ZONE* aZone, PCB_LAYER_ID aLayer, PCB_LA
     {
         buildDifferentNetZoneClearances( aZone, aLayer, zoneClearances );
 
-        if( zoneClearances.OutlineCount() > 0 )
+        if( needTestAreas && zoneClearances.OutlineCount() > 0 )
             testAreas.BooleanSubtract( zoneClearances );
     }
 
     DUMP_POLYS_TO_COPPER_LAYER( testAreas, In4_Cu, wxT( "minus-clearance-holes" ) );
 
     // Prune features that don't meet minimum-width criteria
-    if( half_min_width - epsilon > epsilon )
+    if( needTestAreas && half_min_width - epsilon > epsilon )
     {
         testAreas.Deflate( half_min_width - epsilon, fastCornerStrategy, m_maxError );
         DUMP_POLYS_TO_COPPER_LAYER( testAreas, In5_Cu, wxT( "spoke-test-deflated" ) );
