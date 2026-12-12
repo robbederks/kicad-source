@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <condition_variable>
 #include <future>
 #include <thread>
 #include <wx/filename.h>
@@ -1036,7 +1037,9 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
                     }
                 }
 
-                std::atomic<int> remaining( (int) count );
+                // Wakes the drain loop below as soon as the last task is done
+                std::mutex              doneMutex;
+                std::condition_variable doneCv;
 
                 // This fill's own outstanding tasks.  The wrapper decrements rather than
                 // process() so that process() has unwound before the count can reach zero.
@@ -1050,10 +1053,15 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
                             inFlight.fetch_add( 1, std::memory_order_relaxed );
 
                             tp.detach_task(
-                                    [&process, &inFlight, idx]()
+                                    [&process, &inFlight, &doneMutex, &doneCv, idx]()
                                     {
                                         process( idx );
+
+                                        // Held while notifying so that the waiter can't miss it
+                                        // or let the locals go out of scope under this task
+                                        std::lock_guard<std::mutex> lock( doneMutex );
                                         inFlight.fetch_sub( 1, std::memory_order_acq_rel );
+                                        doneCv.notify_all();
                                     } );
                         };
 
@@ -1071,8 +1079,6 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
 
                             if( filled != 0 && !cancelled.load() )
                                 aTessFn( aFillItems[idx] );
-
-                            remaining.fetch_sub( 1, std::memory_order_acq_rel );
                         };
 
                 // Seed the pool with every dependency-free item.
@@ -1082,26 +1088,31 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
                         dispatch( i );
                 }
 
-                // Drain the DAG, keeping the UI responsive and honoring cancellation.
-                while( remaining.load( std::memory_order_acquire ) > 0 )
+                // Drain the DAG, keeping the UI responsive and honoring cancellation.  The
+                // detached tasks capture the locals above by reference, so every one of them has
+                // to have fully unwound before we return (issue 24758).  Not tp.wait(), which
+                // waits on the whole pool.
+                std::unique_lock<std::mutex> lock( doneMutex );
+
+                while( inFlight.load( std::memory_order_acquire ) > 0 )
                 {
                     if( m_progressReporter )
                     {
+                        lock.unlock();
                         m_progressReporter->KeepRefreshing();
 
                         if( m_progressReporter->IsCancelled() )
                             cancelled = true;
+
+                        lock.lock();
                     }
 
-                    std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+                    doneCv.wait_for( lock, std::chrono::milliseconds( 20 ),
+                                     [&]()
+                                     {
+                                         return inFlight.load( std::memory_order_acquire ) == 0;
+                                     } );
                 }
-
-                // remaining hits zero inside the final task, before it has unwound.  The detached
-                // tasks capture process/successors/inDegree by reference, so we must let every
-                // worker fully exit before those locals leave scope or a straggler dereferences
-                // freed state (issue 24758).  Not tp.wait(), which waits on the whole pool.
-                while( inFlight.load( std::memory_order_acquire ) > 0 )
-                    std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
             };
 
     run_fill_waves( toFill, fill_lambda, tesselate_lambda, fill_item_dependency, true );
