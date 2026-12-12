@@ -2290,6 +2290,7 @@ namespace Clipper2Lib {
     sel_ = e;
     bool    in_order = true;
     int64_t prev_x = std::numeric_limits<int64_t>::min();
+    top_edges_.clear();
     while (e)
     {
       e->prev_in_sel = e->prev_in_ael;
@@ -2300,8 +2301,12 @@ namespace Clipper2Lib {
       e->curr_x = TopX(*e, top_y);
       if (e->curr_x < prev_x) in_order = false;
       prev_x = e->curr_x;
+      if (e->top.y == top_y) top_edges_.push_back(e);
       e = e->next_in_ael;
     }
+    //With no edges crossing, every edge is where DoTopOfScanbeam() would put
+    //it, and the ones that end at top_y are all it still has to visit.
+    top_edges_valid_ = in_order;
     // true when at least two edges swap places within this scanbeam
     return !in_order;
   }
@@ -2569,6 +2574,7 @@ namespace Clipper2Lib {
 
   bool ClipperBase::BuildIntersectList(const int64_t top_y)
   {
+    top_edges_valid_ = false;
     if (!actives_ || !actives_->next_in_ael) return false;
 
     //Calculate edge positions at the top of the current scanbeam, and from this
@@ -2898,6 +2904,44 @@ namespace Clipper2Lib {
   void ClipperBase::DoTopOfScanbeam(const int64_t y)
   {
     sel_ = nullptr;  // sel_ is reused to flag horizontals (see PushHorz below)
+    if (top_edges_valid_)
+    {
+      //The edges ending here were collected from left to right, and nothing
+      //has changed their order since. The loop below would treat them in the
+      //same order, and only recompute the position of all the others.
+      top_edges_valid_ = false;
+      for (size_t i = 0; i < top_edges_.size(); ++i)
+      {
+        Active* te = top_edges_[i];
+        if (!te) continue;  // already removed as the pair of a maxima
+        te->curr_x = te->top.x;
+        if (IsMaxima(*te))
+        {
+          if (!IsOpenEnd(*te))
+          {
+            //DoMaxima() also deletes the other edge of the maxima
+            Active* max_pair = GetMaximaPair(*te);
+            if (max_pair)
+              for (size_t j = i + 1; j < top_edges_.size(); ++j)
+                if (top_edges_[j] == max_pair)
+                {
+                  top_edges_[j] = nullptr;
+                  break;
+                }
+          }
+          DoMaxima(*te);  // TOP OF BOUND (MAXIMA)
+        }
+        else
+        {
+          //INTERMEDIATE VERTEX ...
+          if (IsHotEdge(*te)) AddOutPt(*te, te->top);
+          UpdateEdgeIntoAEL(te);
+          if (IsHorizontal(*te))
+            PushHorz(*te);  // horizontals are processed later
+        }
+      }
+      return;
+    }
     Active* e = actives_;
     while (e)
     {

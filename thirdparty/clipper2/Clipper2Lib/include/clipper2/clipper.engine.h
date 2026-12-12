@@ -220,6 +220,8 @@ namespace Clipper2Lib {
 		int64_t bot_y_ = 0;
 		bool minima_list_sorted_ = false;
 		bool using_polytree_ = false;
+		bool top_edges_valid_ = false;
+		std::vector<Active*> top_edges_;
 		Active* actives_ = nullptr;
 		Active *sel_ = nullptr;
 		LocalMinimaList minima_list_;		//pointers in case of memory reallocs
