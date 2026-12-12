@@ -435,17 +435,20 @@ CN_CONNECTIVITY_ALGO::SearchClusters( CLUSTER_SEARCH_MODE aMode, bool aExcludeZo
     bool withinAnyNet = ( aMode != CSM_PROPAGATE );
 
     std::deque<CN_ITEM*> Q;
-    std::set<CN_ITEM*> item_set;
+
+    // The items to start a cluster from, in the order of their addresses.  Going through a
+    // sorted list with a flag for each item gives the clusters that a set to take the first
+    // item from and a set of the visited items give, without a node to allocate and a tree to
+    // walk for each of the tens of thousands of lookups.
+    std::vector<CN_ITEM*> items;
 
     CLUSTERS clusters;
 
     if( m_itemList.IsDirty() )
         searchConnections();
 
-    std::set<CN_ITEM*> visited;
-
     auto addToSearchList =
-            [&item_set, withinAnyNet, aSingleNet, &aExcludeZones]( CN_ITEM *aItem )
+            [&items, withinAnyNet, aSingleNet, &aExcludeZones]( CN_ITEM *aItem )
             {
                 if( withinAnyNet && aItem->Net() <= 0 )
                     return;
@@ -459,28 +462,48 @@ CN_CONNECTIVITY_ALGO::SearchClusters( CLUSTER_SEARCH_MODE aMode, bool aExcludeZo
                 if( aExcludeZones && aItem->Parent()->Type() == PCB_ZONE_T )
                     return;
 
-                item_set.insert( aItem );
+                items.push_back( aItem );
             };
 
+    items.reserve( m_itemList.Size() );
     std::for_each( m_itemList.begin(), m_itemList.end(), addToSearchList );
+
+    std::sort( items.begin(), items.end(), std::less<CN_ITEM*>() );
+    items.erase( std::unique( items.begin(), items.end() ), items.end() );
+
+    std::vector<char>  visitedItems( items.size(), 0 );
+    std::set<CN_ITEM*> visitedOthers;
+
+    // @return true if the item had not been visited yet
+    auto visit =
+            [&]( CN_ITEM* aItem )
+            {
+                auto it = std::lower_bound( items.begin(), items.end(), aItem, std::less<CN_ITEM*>() );
+
+                if( it == items.end() || *it != aItem )
+                    return visitedOthers.insert( aItem ).second;
+
+                char& flag = visitedItems[it - items.begin()];
+
+                if( flag )
+                    return false;
+
+                flag = 1;
+                return true;
+            };
 
     if( m_progressReporter && m_progressReporter->IsCancelled() )
         return CLUSTERS();
 
-    while( !item_set.empty() )
+    for( size_t idx = 0; idx < items.size(); ++idx )
     {
+        if( visitedItems[idx] )
+            continue;
+
         std::shared_ptr<CN_CLUSTER> cluster = std::make_shared<CN_CLUSTER>();
-        CN_ITEM*                    root;
-        auto                        it = item_set.begin();
+        CN_ITEM*                    root = items[idx];
 
-        while( it != item_set.end() && visited.contains( *it ) )
-            it = item_set.erase( item_set.begin() );
-
-        if( it == item_set.end() )
-            break;
-
-        root = *it;
-        visited.insert( root );
+        visitedItems[idx] = 1;
 
         Q.clear();
         Q.push_back( root );
@@ -500,11 +523,8 @@ CN_CONNECTIVITY_ALGO::SearchClusters( CLUSTER_SEARCH_MODE aMode, bool aExcludeZo
                 if( aExcludeZones && n->Parent()->Type() == PCB_ZONE_T )
                     continue;
 
-                if( !visited.contains( n ) && n->Valid() )
-                {
-                    visited.insert( n );
+                if( n->Valid() && visit( n ) )
                     Q.push_back( n );
-                }
             }
         }
 
