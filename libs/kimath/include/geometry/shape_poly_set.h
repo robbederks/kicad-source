@@ -582,6 +582,20 @@ public:
     {
         cacheTriangulation( aPartition, aSimplify, nullptr );
     }
+
+    /**
+     * Build the triangulation of a set that is the output of Fracture().
+     *
+     * Such outlines have no holes and only touch themselves, along the corridors Fracture() cut
+     * and at pinch points, so they can be triangulated as they are.  CacheTriangulation() cannot
+     * tell them from outlines that really cross themselves and fractures them all over again,
+     * which costs far more than the triangulation itself.
+     */
+    void CacheFracturedTriangulation( bool aPartition = true )
+    {
+        cacheTriangulation( aPartition, false, nullptr, true );
+    }
+
     bool IsTriangulationUpToDate() const;
 
     HASH_128 GetHash() const;
@@ -1489,7 +1503,8 @@ public:
 
 protected:
     void cacheTriangulation( bool aPartition, bool aSimplify,
-                             std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>* aHintData );
+                             std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>* aHintData,
+                             bool aFractured = false );
 
 private:
     enum DROP_TRIANGULATION_FLAG { SINGLETON };

@@ -3213,7 +3213,8 @@ static SHAPE_POLY_SET partitionPolyIntoRegularCellGrid( const SHAPE_POLY_SET& aP
 
 
 void SHAPE_POLY_SET::cacheTriangulation( bool aPartition, bool aSimplify,
-                                         std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>* aHintData )
+                                         std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>* aHintData,
+                                         bool aFractured )
 {
     // if( m_triangulationValid && m_hashValid && m_hash == checksum() )
     //     return;
@@ -3290,30 +3291,59 @@ void SHAPE_POLY_SET::cacheTriangulation( bool aPartition, bool aSimplify,
         for( int ii = 0; ii < OutlineCount(); ++ii )
         {
             // This partitions into regularly-sized grids (1cm in Pcbnew)
-            SHAPE_POLY_SET flattened( Outline( ii ) );
+            auto triangulateOutline =
+                    [&]( bool aAssumeFractured )
+                    {
+                        SHAPE_POLY_SET flattened( Outline( ii ) );
 
-            for( int jj = 0; jj < HoleCount( ii ); ++jj )
-                flattened.AddHole( Hole( ii, jj ) );
+                        for( int jj = 0; jj < HoleCount( ii ); ++jj )
+                            flattened.AddHole( Hole( ii, jj ) );
 
-            flattened.ClearArcs();
+                        flattened.ClearArcs();
 
-            if( flattened.HasHoles() || flattened.IsSelfIntersecting() )
+                        if( aAssumeFractured )
+                        {
+                            // Already fractured, so only the pinch points are left to deal with
+                            if( flattened.IsSelfIntersecting() )
+                                flattened.splitSelfTouchingOutlines();
+                        }
+                        else if( flattened.HasHoles() || flattened.IsSelfIntersecting() )
+                        {
+                            // Fracture first to merge holes into the outline before splitting
+                            // self-touching outlines.  If splitSelfTouchingOutlines runs first,
+                            // the new split polygon gets no holes and its triangles span the
+                            // knockout areas.
+                            flattened.Fracture();
+                            flattened.splitSelfTouchingOutlines();
+                        }
+                        else if( aSimplify )
+                        {
+                            flattened.Simplify();
+                        }
+
+                        SHAPE_POLY_SET partitions = partitionPolyIntoRegularCellGrid( flattened, 1e7 );
+
+                        // This pushes the triangulation for all polys in partitions
+                        // to be referenced to the ii-th polygon
+                        return triangulate( partitions, ii, m_triangulatedPolys, aHintData );
+                    };
+
+            const size_t triangulatedBefore = m_triangulatedPolys.size();
+            bool         ok = false;
+
+            if( aFractured && HoleCount( ii ) == 0 )
             {
-                // Fracture first to merge holes into the outline before splitting
-                // self-touching outlines.  If splitSelfTouchingOutlines runs first,
-                // the new split polygon gets no holes and its triangles span the
-                // knockout areas.
-                flattened.Fracture();
-                flattened.splitSelfTouchingOutlines();
+                ok = triangulateOutline( true );
+
+                // Not what Fracture() would have produced after all
+                if( !ok )
+                    m_triangulatedPolys.resize( triangulatedBefore );
             }
-            else if( aSimplify )
-                flattened.Simplify();
 
-            SHAPE_POLY_SET partitions = partitionPolyIntoRegularCellGrid( flattened, 1e7 );
+            if( !ok )
+                ok = triangulateOutline( false );
 
-            // This pushes the triangulation for all polys in partitions
-            // to be referenced to the ii-th polygon
-            if( !triangulate( partitions, ii , m_triangulatedPolys, aHintData ) )
+            if( !ok )
             {
                 wxLogTrace( TRIANGULATE_TRACE, "Failed to triangulate partitioned polygon %d", ii );
             }
