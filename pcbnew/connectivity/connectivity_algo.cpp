@@ -260,8 +260,12 @@ void CN_CONNECTIVITY_ALGO::searchConnections()
 
     m_itemList.RemoveInvalidItems( garbage );
 
-    for( CN_ITEM* item : garbage )
-        delete item;
+    // Freeing the triangles and anchors of a refilled plane takes about as long as indexing them
+    ParallelForIdle( garbage.size(),
+                     [&]( int aIdx )
+                     {
+                         delete garbage[aIdx];
+                     } );
 
 #ifdef PROFILE
     garbage_collection.Show();
@@ -303,7 +307,30 @@ void CN_CONNECTIVITY_ALGO::searchConnections()
                             return 0;
 
                         CN_VISITOR visitor( dirtyItems[ii], &deferredNetCodes, &deferredNetCodesMutex );
-                        m_itemList.FindNearby( dirtyItems[ii], visitor );
+
+                        if( dirtyItems[ii]->Parent()->Type() == PCB_ZONE_T )
+                        {
+                            // A plane has everything on its layer to check, which is the
+                            // work of many items put together
+                            std::vector<CN_ITEM*> candidates;
+
+                            m_itemList.FindNearby( dirtyItems[ii],
+                                                   [&]( CN_ITEM* aCandidate )
+                                                   {
+                                                       candidates.push_back( aCandidate );
+                                                       return true;
+                                                   } );
+
+                            ParallelForIdle( candidates.size(),
+                                             [&]( int aIdx )
+                                             {
+                                                 visitor( candidates[aIdx] );
+                                             } );
+                        }
+                        else
+                        {
+                            m_itemList.FindNearby( dirtyItems[ii], visitor );
+                        }
 
                         if( m_progressReporter )
                             m_progressReporter->AdvanceProgress();
@@ -773,7 +800,9 @@ void CN_CONNECTIVITY_ALGO::FillIsolatedIslandsMap( std::map<ZONE*, std::map<PCB_
                     ZONE_ITEM&     zi = zoneItems[aIdx];
                     CN_ZONE_LAYER* zitem = new CN_ZONE_LAYER( zi.zone, zi.layer, zi.outline );
 
-                    zitem->BuildRTree();
+                    const SHAPE_POLY_SET::PARALLEL_FOR parallelFor = ParallelForIdle;
+
+                    zitem->BuildRTree( &parallelFor );
 
                     for( const VECTOR2I& pt : zi.zone->GetFilledPolysList( zi.layer )
                                                       ->COutline( zi.outline ).CPoints() )
