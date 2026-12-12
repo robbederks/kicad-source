@@ -596,6 +596,18 @@ public:
         cacheTriangulation( aPartition, false, nullptr, true );
     }
 
+    /// Calls a function for each index below a count, in any order and on any threads
+    using PARALLEL_FOR = std::function<void( int, const std::function<void( int )>& )>;
+
+    /**
+     * As CacheFracturedTriangulation(), with the cells of the large outlines cut out and
+     * triangulated through \a aParallelFor, which is free to do that on several threads.
+     */
+    void CacheFracturedTriangulationParallel( const PARALLEL_FOR& aParallelFor )
+    {
+        cacheTriangulation( true, false, nullptr, true, &aParallelFor );
+    }
+
     bool IsTriangulationUpToDate() const;
 
     HASH_128 GetHash() const;
@@ -1504,7 +1516,8 @@ public:
 protected:
     void cacheTriangulation( bool aPartition, bool aSimplify,
                              std::vector<std::unique_ptr<TRIANGULATED_POLYGON>>* aHintData,
-                             bool aFractured = false );
+                             bool aFractured = false,
+                             const PARALLEL_FOR* aParallelFor = nullptr );
 
 private:
     enum DROP_TRIANGULATION_FLAG { SINGLETON };
