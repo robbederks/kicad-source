@@ -1234,8 +1234,51 @@ struct FractureEdge
 typedef std::vector<FractureEdge> FractureEdgeSet;
 
 
+/**
+ * The edges that the bridge of a hole may land on, by the rows of the polygon that they cross.
+ *
+ * A bridge runs along one row, so only the edges listed there have to be looked at instead of
+ * all the edges there are, which made fracturing a plane take as long as the number of its
+ * holes times the number of its points.  The edges are added in the order of their indexes,
+ * which is the order in which a row lists them.
+ */
+struct FractureRows
+{
+    FractureRows( int aYMin, int aYMax, size_t aEdgeCount ) :
+            m_yMin( aYMin )
+    {
+        size_t count = std::clamp<size_t>( aEdgeCount / 16, 1, 1 << 16 );
+
+        m_height = ( (int64_t) aYMax - aYMin ) / (int64_t) count + 1;
+        m_rows.resize( count );
+    }
+
+    size_t Row( int aY ) const
+    {
+        int64_t row = ( (int64_t) aY - m_yMin ) / m_height;
+
+        return (size_t) std::clamp<int64_t>( row, 0, (int64_t) m_rows.size() - 1 );
+    }
+
+    void Add( const FractureEdgeSet& aEdges, FractureEdge::Index aIndex )
+    {
+        const FractureEdge& edge = aEdges[aIndex];
+        size_t              first = Row( std::min( edge.m_p1.y, edge.m_p2.y ) );
+        size_t              last = Row( std::max( edge.m_p1.y, edge.m_p2.y ) );
+
+        for( size_t row = first; row <= last; ++row )
+            m_rows[row].push_back( aIndex );
+    }
+
+    int                                           m_yMin;
+    int64_t                                       m_height;
+    std::vector<std::vector<FractureEdge::Index>> m_rows;
+};
+
+
 static FractureEdge* processHole( FractureEdgeSet& edges, FractureEdge::Index provokingIndex,
-                                  FractureEdge::Index edgeIndex, FractureEdge::Index bridgeIndex )
+                                  FractureEdge::Index edgeIndex, FractureEdge::Index bridgeIndex,
+                                  FractureRows* aRows = nullptr )
 {
     FractureEdge& edge = edges[edgeIndex];
     int           x = edge.m_p1.x;
@@ -1248,33 +1291,45 @@ static FractureEdge* processHole( FractureEdgeSet& edges, FractureEdge::Index pr
     // Since this function is run for all holes left to right, no need to
     // check for any edge beyond the provoking one because they will always be
     // further to the right, and unconnected to the outline anyway.
-    for( FractureEdge::Index i = 0; i < provokingIndex; i++ )
+    auto consider =
+            [&]( FractureEdge& e )
+            {
+                // Don't consider this edge if it can't be bridged to, or faces left.
+                if( !e.matches( y ) )
+                    return;
+
+                int x_intersect;
+
+                if( e.m_p1.y == e.m_p2.y ) // horizontal edge
+                {
+                    x_intersect = std::max( e.m_p1.x, e.m_p2.x );
+                }
+                else
+                {
+                    x_intersect =
+                            e.m_p1.x + rescale( e.m_p2.x - e.m_p1.x, y - e.m_p1.y, e.m_p2.y - e.m_p1.y );
+                }
+
+                int dist = ( x - x_intersect );
+
+                if( dist >= 0 && dist < min_dist )
+                {
+                    min_dist = dist;
+                    x_nearest = x_intersect;
+                    e_nearest = &e;
+                }
+            };
+
+    if( aRows )
     {
-        FractureEdge& e = edges[i];
-        // Don't consider this edge if it can't be bridged to, or faces left.
-        if( !e.matches( y ) )
-            continue;
-
-        int x_intersect;
-
-        if( e.m_p1.y == e.m_p2.y ) // horizontal edge
-        {
-            x_intersect = std::max( e.m_p1.x, e.m_p2.x );
-        }
-        else
-        {
-            x_intersect =
-                    e.m_p1.x + rescale( e.m_p2.x - e.m_p1.x, y - e.m_p1.y, e.m_p2.y - e.m_p1.y );
-        }
-
-        int dist = ( x - x_intersect );
-
-        if( dist >= 0 && dist < min_dist )
-        {
-            min_dist = dist;
-            x_nearest = x_intersect;
-            e_nearest = &e;
-        }
+        // Everything listed in the rows comes before this hole
+        for( FractureEdge::Index i : aRows->m_rows[aRows->Row( y )] )
+            consider( edges[i] );
+    }
+    else
+    {
+        for( FractureEdge::Index i = 0; i < provokingIndex; i++ )
+            consider( edges[i] );
     }
 
     if( e_nearest )
@@ -1341,6 +1396,8 @@ static void fractureSingleCacheFriendly( SHAPE_POLY_SET::POLYGON& paths )
         int                 y_or_bridge;
     };
     std::vector<PathInfo> sorted_paths;
+    int                   y_lowest = std::numeric_limits<int>::max();
+    int                   y_highest = std::numeric_limits<int>::min();
     const int             paths_count = static_cast<int>( paths.size() );
     sorted_paths.reserve( paths_count );
 
@@ -1363,7 +1420,12 @@ static void fractureSingleCacheFriendly( SHAPE_POLY_SET::POLYGON& paths )
             }
             if( point.y < y_min )
                 y_min = point.y;
+
+            if( point.y > y_highest )
+                y_highest = point.y;
         }
+
+        y_lowest = std::min( y_lowest, y_min );
 
         sorted_paths.emplace_back( PathInfo{ path_index, leftmost, x_min, y_min } );
     }
@@ -1412,10 +1474,23 @@ static void fractureSingleCacheFriendly( SHAPE_POLY_SET::POLYGON& paths )
         outline = false; // first path is always the outline
     }
 
+    // Looking through all the edges is quicker for a few holes than keeping track of the rows
+    std::unique_ptr<FractureRows> rows;
+
+    if( paths_count > 32 )
+    {
+        rows = std::make_unique<FractureRows>( y_lowest, y_highest, edges.size() );
+
+        // The outline
+        for( FractureEdge::Index i = 0; i < sorted_paths[1].path_or_provoking_index; i++ )
+            rows->Add( edges, i );
+    }
+
     for( auto it = sorted_paths.begin() + 1; it != sorted_paths.end(); it++ )
     {
         auto edge = processHole( edges, it->path_or_provoking_index,
-                                 it->path_or_provoking_index + it->leftmost, it->y_or_bridge );
+                                 it->path_or_provoking_index + it->leftmost, it->y_or_bridge,
+                                 rows.get() );
 
         // If we can't handle the hole, the zone is broken (maybe)
         if( !edge )
@@ -1423,6 +1498,14 @@ static void fractureSingleCacheFriendly( SHAPE_POLY_SET::POLYGON& paths )
             wxLogWarning( wxT( "Broken polygon, dropping path" ) );
 
             return;
+        }
+
+        // The hole, the bridge to it and the rest of the edge that the bridge split are there
+        // for the holes to come
+        if( rows )
+        {
+            for( FractureEdge::Index i = it->path_or_provoking_index; i < it->y_or_bridge + 3; i++ )
+                rows->Add( edges, i );
         }
     }
 
