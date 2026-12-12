@@ -1087,9 +1087,14 @@ public:
      *                        #ROUND_ALL_CORNERS to round regardless of angles
      * @param aMaxError is the allowable deviation when rounding corners with an approximated
      *                  polygon
+     * @param aSimplify set to simplify the output polygon.
+     * @param aDirectConcaveJoins set to work out where the edges at a concave corner meet
+     *                            once they are offset, instead of leaving that to the union
+     *                            that follows.  A lot faster for polygons with many concave
+     *                            corners, and the same but for the rounding of those points.
      */
     void Inflate( int aAmount, CORNER_STRATEGY aCornerStrategy, int aMaxError,
-                  bool aSimplify = false );
+                  bool aSimplify = false, bool aDirectConcaveJoins = false );
 
     void Deflate( int aAmount, CORNER_STRATEGY aCornerStrategy, int aMaxError )
     {
@@ -1536,7 +1541,8 @@ private:
                      const std::vector<CLIPPER_Z_VALUE>&                 aZValueBuffer,
                      const std::vector<SHAPE_ARC>&                       aArcBuffer );
 
-    void inflate2( int aAmount, int aCircleSegCount, CORNER_STRATEGY aCornerStrategy, bool aSimplify = false );
+    void inflate2( int aAmount, int aCircleSegCount, CORNER_STRATEGY aCornerStrategy,
+                   bool aSimplify = false, bool aDirectConcaveJoins = false );
 
     void inflateLine2( const SHAPE_LINE_CHAIN& aLine, int aAmount, int aCircleSegCount,
                        CORNER_STRATEGY aCornerStrategy, bool aSimplify = false );
