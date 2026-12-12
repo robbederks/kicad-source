@@ -1633,9 +1633,13 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
     // Build a spatial index per filled zone-layer for O(log V) containment queries instead of
     // O(V) ray-casting. This is critical for boards with large zone fills (many vertices) and
     // many vias/pads.
+    //
+    // Each index is only built once a via or pad actually falls on its zone, as indexing the
+    // edges of a large fill is far from free and most fills are never asked about.
     struct INDEXED_ZONE
     {
         BOX2I                                       bbox;
+        std::shared_ptr<SHAPE_POLY_SET>             fill;
         std::unique_ptr<POLY_CONTAINMENT_INDEX>     index;
     };
 
@@ -1667,8 +1671,7 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
 
             INDEXED_ZONE iz;
             iz.bbox = zone->GetBoundingBox();
-            iz.index = std::make_unique<POLY_CONTAINMENT_INDEX>();
-            iz.index->Build( *fill );
+            iz.fill = fill;
             filledZonesByNetLayer[{ zone->GetNetCode(), layer }].push_back( std::move( iz ) );
         }
     }
@@ -1681,10 +1684,16 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
                 if( it == filledZonesByNetLayer.end() )
                     return false;
 
-                for( const INDEXED_ZONE& iz : it->second )
+                for( INDEXED_ZONE& iz : it->second )
                 {
                     if( !iz.bbox.GetInflated( aRadius ).Contains( aCenter ) )
                         continue;
+
+                    if( !iz.index )
+                    {
+                        iz.index = std::make_unique<POLY_CONTAINMENT_INDEX>();
+                        iz.index->Build( *iz.fill );
+                    }
 
                     if( iz.index->Contains( aCenter, aRadius ) )
                         return true;
