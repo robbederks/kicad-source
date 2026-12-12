@@ -2284,10 +2284,12 @@ namespace Clipper2Lib {
   }
 
 
-  inline void ClipperBase::AdjustCurrXAndCopyToSEL(const int64_t top_y)
+  inline bool ClipperBase::AdjustCurrXAndCopyToSEL(const int64_t top_y)
   {
     Active* e = actives_;
     sel_ = e;
+    bool    in_order = true;
+    int64_t prev_x = std::numeric_limits<int64_t>::min();
     while (e)
     {
       e->prev_in_sel = e->prev_in_ael;
@@ -2296,8 +2298,12 @@ namespace Clipper2Lib {
       // it is safe to ignore 'joined' edges here because
       // if necessary they will be split in IntersectEdges()
       e->curr_x = TopX(*e, top_y);
+      if (e->curr_x < prev_x) in_order = false;
+      prev_x = e->curr_x;
       e = e->next_in_ael;
     }
+    // true when at least two edges swap places within this scanbeam
+    return !in_order;
   }
 
   bool ClipperBase::ExecuteInternal(ClipType ct, FillRule fillrule, bool use_polytrees)
@@ -2567,7 +2573,9 @@ namespace Clipper2Lib {
 
     //Calculate edge positions at the top of the current scanbeam, and from this
     //we will determine the intersections required to reach these new positions.
-    AdjustCurrXAndCopyToSEL(top_y);
+    //When the edges keep their order no two of them cross, and the merge sort
+    //below would walk the whole list several times only to find nothing to do.
+    if (!AdjustCurrXAndCopyToSEL(top_y)) return false;
     //Find all edge intersections in the current scanbeam using a stable merge
     //sort that ensures only adjacent edges are intersecting. Intersect info is
     //stored in FIntersectList ready to be processed in ProcessIntersectList.
@@ -2585,6 +2593,14 @@ namespace Clipper2Lib {
         l_end = right;
         r_end = right->jump;
         left->jump = r_end;
+        //Both runs are sorted, so when the last edge of the left run doesn't
+        //lie beyond the first edge of the right run there's nothing to merge.
+        if (right->prev_in_sel->curr_x <= right->curr_x)
+        {
+          prev_base = curr_base;
+          left = r_end;
+          continue;
+        }
         while (left != l_end && right != r_end)
         {
           if (right->curr_x < left->curr_x)
