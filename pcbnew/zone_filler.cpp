@@ -2388,7 +2388,7 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
     // Add non-connected pad clearances
     //
     auto knockoutPadClearance =
-            [&]( PAD* aPad )
+            [&]( PAD* aPad, SHAPE_POLY_SET& aTarget )
             {
                 int  init_gap = evalRulesForItems( PHYSICAL_CLEARANCE_CONSTRAINT, aZone, aPad, aLayer );
                 int  gap = init_gap;
@@ -2402,7 +2402,7 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                 }
 
                 if( flashLayer && gap >= 0 )
-                    addKnockout( aPad, aLayer, gap + extra_margin, aHoles );
+                    addKnockout( aPad, aLayer, gap + extra_margin, aTarget );
 
                 if( hasHole )
                 {
@@ -2424,7 +2424,7 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                     }
 
                     if( gap >= 0 )
-                        addHoleKnockout( aPad, gap + extra_margin, aHoles );
+                        addHoleKnockout( aPad, gap + extra_margin, aTarget );
                 }
 
                 // Handle backdrill and post-machining knockouts
@@ -2460,11 +2460,41 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                         // The bore widens the drill, so it keeps the drill's copper clearance
                         int clearance = std::max( gap, 0 ) + extra_margin;
 
-                        TransformCircleToPolygon( aHoles, aPad->GetPosition(), knockoutSize / 2 + clearance,
+                        TransformCircleToPolygon( aTarget, aPad->GetPosition(), knockoutSize / 2 + clearance,
                                                   m_maxError, ERROR_OUTSIDE );
                     }
                 }
             };
+
+    // Working out the clearance of an item and the shape to keep clear of takes a few
+    // microseconds, of which a plane has thousands to go through.  Do that on all threads,
+    // for what is left after dropping the coincident items, and put the shapes together in
+    // the order of the items.
+    auto knockoutAll =
+            [&]( size_t aCount, const std::function<void( size_t, SHAPE_POLY_SET& )>& aKnockout )
+            {
+                const size_t batchSize = 64;
+                const size_t batches = ( aCount + batchSize - 1 ) / batchSize;
+
+                std::vector<SHAPE_POLY_SET> holes( batches );
+
+                ParallelForIdle( batches,
+                        [&]( int aBatch )
+                        {
+                            if( m_progressReporter && m_progressReporter->IsCancelled() )
+                                return;
+
+                            size_t end = std::min( aCount, ( aBatch + 1 ) * batchSize );
+
+                            for( size_t ii = aBatch * batchSize; ii < end; ++ii )
+                                aKnockout( ii, holes[aBatch] );
+                        } );
+
+                for( const SHAPE_POLY_SET& batch : holes )
+                    aHoles.Append( batch );
+            };
+
+    std::vector<PAD*> pads;
 
     for( PAD* pad : aNoConnectionPads )
     {
@@ -2499,13 +2529,19 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                 continue;
         }
 
-        knockoutPadClearance( pad );
+        pads.push_back( pad );
     }
+
+    knockoutAll( pads.size(),
+                 [&]( size_t aIdx, SHAPE_POLY_SET& aTarget )
+                 {
+                     knockoutPadClearance( pads[aIdx], aTarget );
+                 } );
 
     // Add non-connected track clearances
     //
     auto knockoutTrackClearance =
-            [&]( PCB_TRACK* aTrack )
+            [&]( PCB_TRACK* aTrack, SHAPE_POLY_SET& aTarget )
             {
                 if( aTrack->GetBoundingBox().Intersects( zone_boundingbox ) )
                 {
@@ -2533,7 +2569,7 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
 
                         if( via->FlashLayer( aLayer ) && gap > 0 )
                         {
-                            via->TransformShapeToPolygon( aHoles, aLayer, gap + extra_margin, m_maxError,
+                            via->TransformShapeToPolygon( aTarget, aLayer, gap + extra_margin, m_maxError,
                                                           ERROR_OUTSIDE );
                         }
 
@@ -2547,7 +2583,7 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                         {
                             int radius = via->GetDrillValue() / 2;
 
-                            TransformCircleToPolygon( aHoles, via->GetPosition(), radius + gap + extra_margin,
+                            TransformCircleToPolygon( aTarget, via->GetPosition(), radius + gap + extra_margin,
                                                       m_maxError, ERROR_OUTSIDE );
                         }
 
@@ -2584,7 +2620,7 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                                 // The bore widens the drill, so it keeps the drill's copper clearance
                                 int clearance = std::max( gap, 0 ) + extra_margin;
 
-                                TransformCircleToPolygon( aHoles, via->GetPosition(), knockoutSize / 2 + clearance,
+                                TransformCircleToPolygon( aTarget, via->GetPosition(), knockoutSize / 2 + clearance,
                                                           m_maxError, ERROR_OUTSIDE );
                             }
                         }
@@ -2593,12 +2629,14 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                     {
                         if( gap >= 0 )
                         {
-                            aTrack->TransformShapeToPolygon( aHoles, aLayer, gap + extra_margin, m_maxError,
+                            aTrack->TransformShapeToPolygon( aTarget, aLayer, gap + extra_margin, m_maxError,
                                                              ERROR_OUTSIDE );
                         }
                     }
                 }
             };
+
+    std::vector<PCB_TRACK*> tracks;
 
     for( PCB_TRACK* track : m_board->Tracks() )
     {
@@ -2626,8 +2664,14 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                 continue;
         }
 
-        knockoutTrackClearance( track );
+        tracks.push_back( track );
     }
+
+    knockoutAll( tracks.size(),
+                 [&]( size_t aIdx, SHAPE_POLY_SET& aTarget )
+                 {
+                     knockoutTrackClearance( tracks[aIdx], aTarget );
+                 } );
 
     // Add graphic item clearances.
     //
