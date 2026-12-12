@@ -300,43 +300,67 @@ public:
         SetLayers( aLayer, aLayer );
     }
 
-    void BuildRTree()
+    /**
+     * Index the triangles of the outline.
+     *
+     * Each triangulated polygon gets an index of its own, which for a large outline means one
+     * for each cell of the grid it was triangulated in, so that they can be built separately.
+     *
+     * @param aParallelFor may run the building of the indexes on several threads.
+     */
+    void BuildRTree( const SHAPE_POLY_SET::PARALLEL_FOR* aParallelFor = nullptr )
     {
         if( m_zone->IsTeardropArea() )
             return;
 
-        m_triangulatedPolys.clear();
-        m_rTree.RemoveAll();
+        m_triangles.clear();
 
         std::shared_ptr<SHAPE_POLY_SET> fillPoly = m_zone->GetFilledPolysList( m_layer );
 
         if( !fillPoly )
             return;
 
+        std::vector<const SHAPE_POLY_SET::TRIANGULATED_POLYGON*> sources;
+
         for( unsigned int ii = 0; ii < fillPoly->TriangulatedPolyCount(); ++ii )
         {
             const auto* triangleSet = fillPoly->TriangulatedPolygon( ii );
 
-            if( triangleSet->GetSourceOutlineIndex() != m_subpolyIndex )
-                continue;
-
-            // Deep copy the triangulated polygon. The copy constructor copies the vertex storage
-            // and updates all TRI parent pointers to reference our owned copy. This ensures the
-            // triangles remain valid even if the zone is refilled on another thread.
-            m_triangulatedPolys.push_back(
-                    std::make_unique<SHAPE_POLY_SET::TRIANGULATED_POLYGON>( *triangleSet ) );
+            if( triangleSet->GetSourceOutlineIndex() == m_subpolyIndex )
+                sources.push_back( triangleSet );
         }
 
-        for( const auto& triPoly : m_triangulatedPolys )
-        {
-            for( const SHAPE_POLY_SET::TRIANGULATED_POLYGON::TRI& tri : triPoly->Triangles() )
-            {
-                BOX2I     bbox = tri.BBox();
-                const int mmin[2] = { bbox.GetX(), bbox.GetY() };
-                const int mmax[2] = { bbox.GetRight(), bbox.GetBottom() };
+        m_triangles.resize( sources.size() );
 
-                m_rTree.Insert( mmin, mmax, &tri );
-            }
+        auto build =
+                [&]( int aIdx )
+                {
+                    std::unique_ptr<TRIANGLE_INDEX> index = std::make_unique<TRIANGLE_INDEX>();
+
+                    // The triangles refer to the vertices of the polygon they are in
+                    index->polygon = std::make_unique<SHAPE_POLY_SET::TRIANGULATED_POLYGON>( *sources[aIdx] );
+
+                    for( const SHAPE_POLY_SET::TRIANGULATED_POLYGON::TRI& tri : index->polygon->Triangles() )
+                    {
+                        BOX2I     bbox = tri.BBox();
+                        const int mmin[2] = { bbox.GetX(), bbox.GetY() };
+                        const int mmax[2] = { bbox.GetRight(), bbox.GetBottom() };
+
+                        index->tree.Insert( mmin, mmax, &tri );
+                        index->bbox.Merge( bbox );
+                    }
+
+                    m_triangles[aIdx] = std::move( index );
+                };
+
+        if( aParallelFor && *aParallelFor && sources.size() > 1 )
+        {
+            ( *aParallelFor )( (int) sources.size(), build );
+        }
+        else
+        {
+            for( int ii = 0; ii < (int) sources.size(); ++ii )
+                build( ii );
         }
     }
 
@@ -368,7 +392,14 @@ public:
                     return true;
                 };
 
-        m_rTree.Search( min, max, visitor );
+        for( const std::unique_ptr<TRIANGLE_INDEX>& index : m_triangles )
+        {
+            if( index->bbox.Contains( p ) )
+                index->tree.Search( min, max, visitor );
+
+            if( collision )
+                break;
+        }
 
         return collision;
     }
@@ -423,7 +454,14 @@ public:
                     return true;
                 };
 
-        m_rTree.Search( min, max, visitor );
+        for( const std::unique_ptr<TRIANGLE_INDEX>& index : m_triangles )
+        {
+            if( index->bbox.Intersects( bbox ) )
+                index->tree.Search( min, max, visitor );
+
+            if( collision )
+                break;
+        }
 
         return collision;
     }
@@ -435,9 +473,16 @@ private:
     int                                 m_subpolyIndex;
     PCB_LAYER_ID                        m_layer;
     SHAPE_LINE_CHAIN                    m_outline;       ///< Cached copy of the zone outline
-    ///< Owned deep copies of triangulated polygons (includes vertex storage that TRI references)
-    std::vector<std::unique_ptr<SHAPE_POLY_SET::TRIANGULATED_POLYGON>> m_triangulatedPolys;
-    RTree<const SHAPE*, int, 2, double> m_rTree;
+    /// The triangles of one triangulated polygon of the outline
+    struct TRIANGLE_INDEX
+    {
+        /// Owned deep copy, which includes the vertex storage that the triangles reference
+        std::unique_ptr<SHAPE_POLY_SET::TRIANGULATED_POLYGON> polygon;
+        BOX2I                                                 bbox;
+        RTree<const SHAPE*, int, 2, double>                   tree;
+    };
+
+    std::vector<std::unique_ptr<TRIANGLE_INDEX>> m_triangles;
 };
 
 
