@@ -38,6 +38,8 @@
 #include <memory>
 #include <vector>
 
+#include <cmath>
+
 #include <connectivity/connectivity_rtree.h>
 #include <connectivity/connectivity_data.h>
 
@@ -151,6 +153,26 @@ public:
     {
         m_anchors.emplace_back( std::make_shared<CN_ANCHOR>( aPos, this ) );
         return m_anchors.at( m_anchors.size() - 1 );
+    }
+
+    /**
+     * Adds an anchor at each of the points.
+     *
+     * The anchors are made in one piece and stay around until the last of them is let go of,
+     * which saves an allocation for each point of the outline of a zone fill.
+     */
+    void AddAnchors( const std::vector<VECTOR2I>& aPoints )
+    {
+        std::shared_ptr<std::vector<CN_ANCHOR>> anchors = std::make_shared<std::vector<CN_ANCHOR>>();
+
+        anchors->reserve( aPoints.size() );
+        m_anchors.reserve( m_anchors.size() + aPoints.size() );
+
+        for( const VECTOR2I& pt : aPoints )
+        {
+            anchors->emplace_back( pt, this );
+            m_anchors.emplace_back( anchors, &anchors->back() );
+        }
     }
 
     std::vector<std::shared_ptr<CN_ANCHOR>>& Anchors() { return m_anchors; }
@@ -339,16 +361,7 @@ public:
 
                     // The triangles refer to the vertices of the polygon they are in
                     index->polygon = std::make_unique<SHAPE_POLY_SET::TRIANGULATED_POLYGON>( *sources[aIdx] );
-
-                    for( const SHAPE_POLY_SET::TRIANGULATED_POLYGON::TRI& tri : index->polygon->Triangles() )
-                    {
-                        BOX2I     bbox = tri.BBox();
-                        const int mmin[2] = { bbox.GetX(), bbox.GetY() };
-                        const int mmax[2] = { bbox.GetRight(), bbox.GetBottom() };
-
-                        index->tree.Insert( mmin, mmax, &tri );
-                        index->bbox.Merge( bbox );
-                    }
+                    index->Build();
 
                     m_triangles[aIdx] = std::move( index );
                 };
@@ -376,9 +389,8 @@ public:
         if( m_zone->IsTeardropArea() )
             return m_outline.Collide( p );
 
-        int  min[2] = { p.x, p.y };
-        int  max[2] = { p.x, p.y };
-        bool collision = false;
+        TRIANGLE_INDEX::BOX query = { p.x, p.y, p.x, p.y };
+        bool                collision = false;
 
         auto visitor =
                 [&]( const SHAPE* aShape ) -> bool
@@ -395,7 +407,7 @@ public:
         for( const std::unique_ptr<TRIANGLE_INDEX>& index : m_triangles )
         {
             if( index->bbox.Contains( p ) )
-                index->tree.Search( min, max, visitor );
+                index->Search( query, visitor );
 
             if( collision )
                 break;
@@ -437,10 +449,9 @@ public:
         if( m_zone->IsTeardropArea() )
             return aRefShape->Collide( &m_outline, 0 );
 
-        BOX2I bbox = aRefShape->BBox();
-        int  min[2] = { bbox.GetX(), bbox.GetY() };
-        int  max[2] = { bbox.GetRight(), bbox.GetBottom() };
-        bool collision = false;
+        BOX2I               bbox = aRefShape->BBox();
+        TRIANGLE_INDEX::BOX query = { bbox.GetX(), bbox.GetY(), bbox.GetRight(), bbox.GetBottom() };
+        bool                collision = false;
 
         auto visitor =
                 [&]( const SHAPE* aShape ) -> bool
@@ -457,7 +468,7 @@ public:
         for( const std::unique_ptr<TRIANGLE_INDEX>& index : m_triangles )
         {
             if( index->bbox.Intersects( bbox ) )
-                index->tree.Search( min, max, visitor );
+                index->Search( query, visitor );
 
             if( collision )
                 break;
@@ -473,13 +484,176 @@ private:
     int                                 m_subpolyIndex;
     PCB_LAYER_ID                        m_layer;
     SHAPE_LINE_CHAIN                    m_outline;       ///< Cached copy of the zone outline
-    /// The triangles of one triangulated polygon of the outline
+    /**
+     * The triangles of one triangulated polygon of the outline, in a tree of boxes.
+     *
+     * The triangles are all there before the first of them is looked for and none is added
+     * later, so the tree is packed: the triangles are put in an order that keeps neighbours
+     * together, every so many of them in a row get a box, and so on for the boxes.  That is a
+     * sort and a few arrays to build and to free, where a tree that is grown by inserting has
+     * a path to choose and nodes to allocate and split for each triangle.
+     */
     struct TRIANGLE_INDEX
     {
+        struct BOX
+        {
+            int left;
+            int top;
+            int right;
+            int bottom;
+
+            bool Intersects( const BOX& aOther ) const
+            {
+                return left <= aOther.right && right >= aOther.left
+                        && top <= aOther.bottom && bottom >= aOther.top;
+            }
+
+            void Merge( const BOX& aOther )
+            {
+                left = std::min( left, aOther.left );
+                top = std::min( top, aOther.top );
+                right = std::max( right, aOther.right );
+                bottom = std::max( bottom, aOther.bottom );
+            }
+        };
+
+        /// How many triangles or boxes go into a box of the next level
+        static const size_t FANOUT = 8;
+
         /// Owned deep copy, which includes the vertex storage that the triangles reference
         std::unique_ptr<SHAPE_POLY_SET::TRIANGULATED_POLYGON> polygon;
         BOX2I                                                 bbox;
-        RTree<const SHAPE*, int, 2, double>                   tree;
+
+        /// The triangles in packed order, and the box of each
+        std::vector<const SHAPE*> triangles;
+        std::vector<BOX>          triangleBoxes;
+
+        /// The boxes of every FANOUT triangles in a row, then of every FANOUT of those, and so on
+        std::vector<std::vector<BOX>> levels;
+
+        void Build()
+        {
+            struct ENTRY
+            {
+                const SHAPE* triangle;
+                BOX          box;
+                int64_t      x;
+                int64_t      y;
+            };
+
+            std::vector<ENTRY> entries;
+
+            entries.reserve( polygon->GetTriangleCount() );
+
+            for( const SHAPE_POLY_SET::TRIANGULATED_POLYGON::TRI& tri : polygon->Triangles() )
+            {
+                BOX2I box = tri.BBox();
+
+                entries.push_back( { &tri,
+                                     { box.GetX(), box.GetY(), box.GetRight(), box.GetBottom() },
+                                     (int64_t) box.GetX() + box.GetRight(),
+                                     (int64_t) box.GetY() + box.GetBottom() } );
+                bbox.Merge( box );
+            }
+
+            // Strips across, each sorted along: FANOUT triangles in a row are then close in both
+            const size_t count = entries.size();
+            const size_t strips = std::max<size_t>( 1, std::sqrt( (double) count / FANOUT ) );
+            const size_t perStrip = ( ( count + strips - 1 ) / strips + FANOUT - 1 ) / FANOUT * FANOUT;
+
+            if( strips > 1 )
+            {
+                std::sort( entries.begin(), entries.end(),
+                           []( const ENTRY& a, const ENTRY& b )
+                           {
+                               return a.x < b.x;
+                           } );
+            }
+
+            for( size_t start = 0; start < count; start += perStrip )
+            {
+                std::sort( entries.begin() + start, entries.begin() + std::min( count, start + perStrip ),
+                           []( const ENTRY& a, const ENTRY& b )
+                           {
+                               return a.y < b.y;
+                           } );
+            }
+
+            triangles.reserve( count );
+            triangleBoxes.reserve( count );
+
+            for( const ENTRY& entry : entries )
+            {
+                triangles.push_back( entry.triangle );
+                triangleBoxes.push_back( entry.box );
+            }
+
+            // Each level is an eighth of the one below, and with room for more of them than
+            // there can be they stay where they are while the next is built from them
+            levels.reserve( 24 );
+
+            const std::vector<BOX>* below = &triangleBoxes;
+
+            while( below->size() > FANOUT )
+            {
+                std::vector<BOX> level;
+
+                level.reserve( ( below->size() + FANOUT - 1 ) / FANOUT );
+
+                for( size_t start = 0; start < below->size(); start += FANOUT )
+                {
+                    BOX box = ( *below )[start];
+
+                    for( size_t ii = start + 1; ii < std::min( below->size(), start + FANOUT ); ++ii )
+                        box.Merge( ( *below )[ii] );
+
+                    level.push_back( box );
+                }
+
+                levels.push_back( std::move( level ) );
+                below = &levels.back();
+            }
+        }
+
+        /**
+         * Calls \a aVisitor for each triangle with a box that touches \a aQuery, until it
+         * returns false.
+         */
+        template <class VISITOR>
+        void Search( const BOX& aQuery, VISITOR&& aVisitor ) const
+        {
+            search( (int) levels.size() - 1, 0, aQuery, aVisitor );
+        }
+
+    private:
+        /**
+         * @param aLevel is the level to look at boxes of, or -1 for the triangles.
+         * @param aFirst is the first of the FANOUT of them that are in one box.
+         */
+        template <class VISITOR>
+        bool search( int aLevel, size_t aFirst, const BOX& aQuery, VISITOR& aVisitor ) const
+        {
+            const std::vector<BOX>& boxes = aLevel < 0 ? triangleBoxes : levels[aLevel];
+            const size_t            last = std::min( boxes.size(), aFirst + FANOUT );
+
+            for( size_t ii = aFirst; ii < last; ++ii )
+            {
+                if( !boxes[ii].Intersects( aQuery ) )
+                    continue;
+
+                if( aLevel < 0 )
+                {
+                    if( !aVisitor( triangles[ii] ) )
+                        return false;
+                }
+                else if( !search( aLevel - 1, ii * FANOUT, aQuery, aVisitor ) )
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
     };
 
     std::vector<std::unique_ptr<TRIANGLE_INDEX>> m_triangles;
