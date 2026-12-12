@@ -1450,8 +1450,9 @@ void ZONE::CacheTriangulation( PCB_LAYER_ID aLayer )
     {
         std::lock_guard<std::mutex> lock( m_filledPolysListMutex );
 
+        // Fills are always fractured
         for( auto& [ layer, poly ] : m_FilledPolysList )
-            poly->CacheTriangulation();
+            poly->CacheFracturedTriangulation();
 
         m_Poly->CacheTriangulation( false );
     }
@@ -1472,7 +1473,7 @@ void ZONE::CacheTriangulation( PCB_LAYER_ID aLayer )
         }
 
         if( poly )
-            poly->CacheTriangulation();
+            poly->CacheFracturedTriangulation();
     }
 }
 
