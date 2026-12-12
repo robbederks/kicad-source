@@ -926,7 +926,7 @@ void SHAPE_POLY_SET::InflateWithLinkedHoles( int aFactor, CORNER_STRATEGY aCorne
 
 
 void SHAPE_POLY_SET::inflate2( int aAmount, int aCircleSegCount, CORNER_STRATEGY aCornerStrategy,
-        bool aSimplify )
+        bool aSimplify, bool aDirectConcaveJoins )
 {
     using namespace Clipper2Lib;
     // A thread-local table to avoid repetitive calculations of the coefficient
@@ -1003,6 +1003,7 @@ void SHAPE_POLY_SET::inflate2( int aAmount, int aCircleSegCount, CORNER_STRATEGY
 
     c.ArcTolerance( std::abs( aAmount ) * coeff );
     c.MiterLimit( miterLimit );
+    c.DirectConcaveJoins( aDirectConcaveJoins );
 
     PolyTree64 tree;
 
@@ -1127,11 +1128,11 @@ void SHAPE_POLY_SET::inflateLine2( const SHAPE_LINE_CHAIN& aLine, int aAmount, i
 
 
 void SHAPE_POLY_SET::Inflate( int aAmount, CORNER_STRATEGY aCornerStrategy, int aMaxError,
-                              bool aSimplify )
+                              bool aSimplify, bool aDirectConcaveJoins )
 {
     int segCount = GetArcToSegmentCount( std::abs( aAmount ), aMaxError, FULL_CIRCLE );
 
-    inflate2( aAmount, segCount, aCornerStrategy, aSimplify );
+    inflate2( aAmount, segCount, aCornerStrategy, aSimplify, aDirectConcaveJoins );
 }
 
 

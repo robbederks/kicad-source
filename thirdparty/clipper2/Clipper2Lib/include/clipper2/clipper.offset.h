@@ -61,6 +61,15 @@ private:
 	double arc_tolerance_ = 0.0;
 	bool preserve_collinear_ = false;
 	bool reverse_solution_ = false;
+	bool direct_concave_joins_ = false;
+
+	enum class JoinKind : unsigned char { Standard, Miter, PairCandidate, PairFirst, PairSecond };
+	std::vector<JoinKind> join_kind_;
+	std::vector<double> join_len_;
+	std::vector<double> join_retreat_;
+	std::vector<double> join_in_;
+	std::vector<double> join_out_;
+	PathD join_point_;
 
 #ifdef USINGZ
 	ZCallback64 zCallback64_ = nullptr;
@@ -75,6 +84,7 @@ private:
 	void DoMiter(const Path64& path, size_t j, size_t k, double cos_a);
 	void DoRound(const Path64& path, size_t j, size_t k, double angle);
 	void BuildNormals(const Path64& path);
+	bool FindDirectJoins(const Path64& path);
 	void OffsetPolygon(Group& group, const Path64& path);
 	void OffsetOpenJoined(Group& group, const Path64& path);
 	void OffsetOpenPath(Group& group, const Path64& path);
@@ -111,6 +121,12 @@ public:
 	bool PreserveCollinear() const { return preserve_collinear_; }
 	void PreserveCollinear(bool preserve_collinear){preserve_collinear_ = preserve_collinear;}
 	
+	//DirectConcaveJoins: puts a concave join of a polygon where the offsets of its edges
+	//cross when both edges reach that far, instead of leaving it to the finishing union
+	//to find that point. The result is the same, apart from rounding.
+	bool DirectConcaveJoins() const { return direct_concave_joins_; }
+	void DirectConcaveJoins(bool direct_concave_joins) { direct_concave_joins_ = direct_concave_joins; }
+
 	bool ReverseSolution() const { return reverse_solution_; }
 	void ReverseSolution(bool reverse_solution) {reverse_solution_ = reverse_solution;}
 

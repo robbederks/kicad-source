@@ -10,6 +10,8 @@
 #include "clipper2/clipper.h"
 #include "clipper2/clipper.offset.h"
 
+#include <limits>
+
 namespace Clipper2Lib {
 
 const double floating_point_tolerance = 1e-12;
@@ -369,11 +371,201 @@ void ClipperOffset::OffsetPoint(Group& group, const Path64& path, size_t j, size
 		DoSquare(path, j, k);
 }
 
+bool ClipperOffset::FindDirectJoins(const Path64& path)
+{
+	// A concave join is where the offsets of the two edges cross, as long as each edge is
+	// long enough to cover the end of the other one's offset, which is cut off there. Where
+	// that holds the join is that one point, and there is no negative region for the
+	// finishing union to find and remove.
+	//
+	// The edge between two concave joins may be gone while the edges on either side of it
+	// are long enough, which is what is left of a chamfer when a path is offset back to where
+	// it came from. Those two joins are the point where the offsets of the outer edges cross.
+	const size_t n = path.size();
+	const double delta = group_delta_;
+	const double abs_delta = std::fabs(delta);
+	const double never = std::numeric_limits<double>::max() / 4;
+	const double margin = 2.0;
+
+	if (n < 3 || abs_delta <= floating_point_tolerance) return false;
+
+	join_kind_.assign(n, JoinKind::Standard);
+	join_len_.resize(n);
+	join_retreat_.resize(n);
+	join_in_.assign(n, 0.0);
+	join_out_.assign(n, 0.0);
+	join_point_.resize(n);
+
+	bool found = false;
+
+	// how much of its edges each concave join needs: up to where their offsets cross, and
+	// up to where the end of the other edge's offset is over them
+	for (size_t j = 0, k = n - 1; j < n; k = j, ++j)
+	{
+		const size_t next = (j + 1 == n) ? 0 : j + 1;
+		join_len_[j] = std::hypot(static_cast<double>(path[next].x - path[j].x),
+			static_cast<double>(path[next].y - path[j].y));
+
+		if (join_len_[j] < 1.0) return false;
+
+		const double sin_a = CrossProduct(norms[j], norms[k]);
+		const double cos_a = DotProduct(norms[j], norms[k]);
+
+		if (cos_a > -0.999 && (sin_a * delta < 0))
+		{
+			join_retreat_[j] = (cos_a > -0.9) ?
+				abs_delta * std::fabs(sin_a) / (1 + std::min(cos_a, 0.0)) : never;
+			found = true;
+		}
+		else
+			join_retreat_[j] = -1.0; // not concave
+	}
+
+	if (!found) return false;
+
+	auto retreat = [&](size_t j) { return std::max(join_retreat_[j], 0.0); };
+	auto gone = [&](size_t j, size_t next) // the edge from j to next
+	{
+		return retreat(j) + retreat(next) + margin >= join_len_[j];
+	};
+
+	found = false;
+
+	for (size_t j = 0, k = n - 1; j < n; k = j, ++j)
+	{
+		const size_t next = (j + 1 == n) ? 0 : j + 1;
+
+		if (join_retreat_[j] < 0 || gone(k, j) || gone(j, next)) continue;
+
+		join_kind_[j] = JoinKind::Miter;
+		join_in_[j] = join_out_[j] = join_retreat_[j];
+		found = true;
+	}
+
+	// pairs of concave joins with nothing left of the edge between them
+	for (size_t a = 0, prev = n - 1; a < n; prev = a, ++a)
+	{
+		const size_t b = (a + 1 == n) ? 0 : a + 1;
+		const size_t next = (b + 1 == n) ? 0 : b + 1;
+
+		if (n < 4 || join_retreat_[a] < 0 || join_retreat_[b] < 0 || !gone(a, b)) continue;
+		if (join_kind_[a] != JoinKind::Standard || join_kind_[b] != JoinKind::Standard) continue;
+
+		const PointD& n1 = norms[prev];
+		const PointD& n2 = norms[b];
+		const double sin_a = CrossProduct(n2, n1);
+		const double cos_a = DotProduct(n2, n1);
+
+		// still a concave join, and not one of edges that are close to parallel
+		if (sin_a * delta >= 0 || cos_a < -0.9 || std::fabs(sin_a) < 0.05) continue;
+
+		// where n1 * p = delta and n2 * (p - ab) = delta, taking a as the origin
+		const double abx = static_cast<double>(path[b].x - path[a].x);
+		const double aby = static_cast<double>(path[b].y - path[a].y);
+		const double c1 = delta;
+		const double c2 = delta + n2.x * abx + n2.y * aby;
+		const double det = n1.x * n2.y - n1.y * n2.x;
+		const double px = (c1 * n2.y - c2 * n1.y) / det;
+		const double py = (n1.x * c2 - n2.x * c1) / det;
+
+		// how far back along the edge into a, and forward along the edge out of b
+		const double in = -((px - n1.x * delta) * static_cast<double>(path[a].x - path[prev].x)
+			+ (py - n1.y * delta) * static_cast<double>(path[a].y - path[prev].y)) / join_len_[prev];
+		const double out = ((px - abx - n2.x * delta) * static_cast<double>(path[next].x - path[b].x)
+			+ (py - aby - n2.y * delta) * static_cast<double>(path[next].y - path[b].y)) / join_len_[b];
+
+		if (in < 0 || out < 0) continue;
+
+		// the offset of the edge in between has to stay under that point
+		const PointD& nm = norms[a];
+		const double sign = (delta < 0) ? -1.0 : 1.0;
+
+		if (sign * (nm.x * px + nm.y * py) < abs_delta - 1.0) continue;
+
+		// the ends of the three offsets that are cut off have to be over the outer edges
+		const double d1x = static_cast<double>(path[a].x - path[prev].x) / join_len_[prev];
+		const double d1y = static_cast<double>(path[a].y - path[prev].y) / join_len_[prev];
+		const double d2x = static_cast<double>(path[next].x - path[b].x) / join_len_[b];
+		const double d2y = static_cast<double>(path[next].y - path[b].y) / join_len_[b];
+		const double ends[4][2] = { { n1.x * delta, n1.y * delta },
+			{ nm.x * delta, nm.y * delta },
+			{ abx + nm.x * delta, aby + nm.y * delta },
+			{ abx + n2.x * delta, aby + n2.y * delta } };
+		double need_in = in;
+		double need_out = out;
+
+		for (int e = 1; e < 4; ++e)
+			need_in = std::max(need_in, -(ends[e][0] * d1x + ends[e][1] * d1y));
+
+		for (int e = 0; e < 3; ++e)
+			need_out = std::max(need_out, (ends[e][0] - abx) * d2x + (ends[e][1] - aby) * d2y);
+
+		join_kind_[a] = JoinKind::PairCandidate;
+		join_in_[a] = need_in;
+		join_out_[b] = need_out;
+		join_point_[a] = PointD(path[a].x + px, path[a].y + py);
+	}
+
+	// a pair only stands when the edges on either side of it are still there, going by what
+	// the joins at their other ends may take of them
+	for (size_t a = 0, prev = n - 1; a < n; prev = a, ++a)
+	{
+		if (join_kind_[a] != JoinKind::PairCandidate) continue;
+
+		const size_t b = (a + 1 == n) ? 0 : a + 1;
+		const size_t next = (b + 1 == n) ? 0 : b + 1;
+
+		if (join_out_[prev] + join_in_[a] + margin < join_len_[prev]
+			&& join_out_[b] + join_in_[next] + margin < join_len_[b]
+			&& join_kind_[b] == JoinKind::Standard)
+		{
+			join_kind_[a] = JoinKind::PairFirst;
+			join_kind_[b] = JoinKind::PairSecond;
+			found = true;
+		}
+	}
+
+	for (size_t a = 0; a < n; ++a)
+		if (join_kind_[a] == JoinKind::PairCandidate) join_kind_[a] = JoinKind::Standard;
+
+	return found;
+}
+
 void ClipperOffset::OffsetPolygon(Group& group, const Path64& path)
 {
 	path_out.clear();
-	for (Path64::size_type j = 0, k = path.size() - 1; j < path.size(); k = j, ++j)
-		OffsetPoint(group, path, j, k);	
+
+	if (direct_concave_joins_ && end_type_ == EndType::Polygon && !deltaCallback64_
+		&& FindDirectJoins(path))
+	{
+		for (Path64::size_type j = 0, k = path.size() - 1; j < path.size(); k = j, ++j)
+		{
+			switch (join_kind_[j])
+			{
+			case JoinKind::Miter:
+				DoMiter(path, j, k, DotProduct(norms[j], norms[k]));
+				break;
+			case JoinKind::PairFirst:
+#ifdef USINGZ
+				path_out.emplace_back(join_point_[j].x, join_point_[j].y, path[j].z);
+#else
+				path_out.emplace_back(join_point_[j].x, join_point_[j].y);
+#endif
+				break;
+			case JoinKind::PairSecond:
+				break;
+			default:
+				OffsetPoint(group, path, j, k);
+				break;
+			}
+		}
+	}
+	else
+	{
+		for (Path64::size_type j = 0, k = path.size() - 1; j < path.size(); k = j, ++j)
+			OffsetPoint(group, path, j, k);
+	}
+
     solution->emplace_back(path_out);
 }
 
