@@ -3238,8 +3238,11 @@ void ZONE_FILLER::pruneMinWidth( const ZONE* aZone, SHAPE_POLY_SET& aFillPolys,
 
     dropSmallPolygons( aFillPolys, aZone->GetMinThickness() );
 
+    // Inflating puts back the corners that deflating chamfered, each of them a pair of concave
+    // joins that come back together.  Joining those directly gives the same copper, but not
+    // to the last digit, which the fill that isn't tiled has to stay the same to.
     aFillPolys.Inflate( half_min_width - epsilon, CORNER_STRATEGY::ROUND_ALL_CORNERS, m_maxError,
-                        aSimplify );
+                        aSimplify, ADVANCED_CFG::GetCfg().m_ZoneFillTiled );
     aFillPolys.BooleanIntersection( preDeflate );
 }
 
@@ -3498,9 +3501,11 @@ ZONE_FILLER::buildTiledFill( const ZONE* aZone, PCB_LAYER_ID aLayer, const SHAPE
                 fill.Fracture( single );
                 connect_nearby_polys( fill, minThickness );
 
-                // What the inflating leaves over itself goes when the knockouts are taken out
+                // What the inflating leaves over itself goes when the knockouts are taken out.
+                // Nearly every corner of a hole that the deflating chamfered is a pair of
+                // concave joins here that come back together, which are best joined directly.
                 fill.Inflate( half_min_width - epsilon, CORNER_STRATEGY::ROUND_ALL_CORNERS,
-                              m_maxError, single );
+                              m_maxError, single, true );
 
                 for( int idx : lateHoles[aTile] )
                     knockouts.AddPolygon( aLateHoles.CPolygon( idx ) );
