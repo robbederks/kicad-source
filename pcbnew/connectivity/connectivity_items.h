@@ -243,7 +243,7 @@ public:
 
             if( m_dirty.load( std::memory_order_relaxed ) && m_valid )
             {
-                m_bbox = m_parent->GetBoundingBox();
+                m_bbox = computeBBox();
                 m_dirty.store( false, std::memory_order_release );
             }
         }
@@ -281,6 +281,9 @@ public:
     }
 
 protected:
+    /// @return the box to find the item by, which is that of its parent unless it is a part of it
+    virtual BOX2I computeBBox() const { return m_parent->GetBoundingBox(); }
+
     std::atomic<bool> m_dirty;       ///< used to identify recently added item not yet
                                      ///< scanned into the connectivity search
     int             m_start_layer;   ///< start layer of the item N.B. B_Cu is set to INT_MAX
@@ -318,6 +321,9 @@ public:
 
         if( fillPoly && aSubpolyIndex < fillPoly->OutlineCount() )
             m_outline = fillPoly->Outline( aSubpolyIndex );
+
+        if( m_outline.PointCount() > 0 )
+            m_outlineBBox = m_outline.BBox();
 
         SetLayers( aLayer, aLayer );
     }
@@ -479,7 +485,20 @@ public:
 
     bool HasSingleConnection();
 
+protected:
+    /**
+     * An outline of a fill is found by its own box.
+     *
+     * With the box of the zone, each island of a plane would be checked against everything
+     * on the layer of the plane, and everything there against each island.
+     */
+    BOX2I computeBBox() const override
+    {
+        return m_outline.PointCount() > 0 ? m_outlineBBox : CN_ITEM::computeBBox();
+    }
+
 private:
+    BOX2I                               m_outlineBBox;
     ZONE*                               m_zone;
     int                                 m_subpolyIndex;
     PCB_LAYER_ID                        m_layer;
