@@ -416,7 +416,8 @@ bool MULTI_DRAGGER::FixRoute( bool aForceCommit )
     return false;
 }
 
-bool MULTI_DRAGGER::tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk )
+bool MULTI_DRAGGER::tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk,
+                                   WALKAROUND::WALK_POLICY aPolicy )
 {
     WALKAROUND walkaround( aNode, Router() );
     walkaround.SetSolidsOnly( false );
@@ -424,15 +425,15 @@ bool MULTI_DRAGGER::tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk )
     walkaround.SetLogger( Logger() );
     walkaround.SetIterationLimit( Settings().WalkaroundIterationLimit() );
     walkaround.SetLengthLimit( true, 3.0 );
-    walkaround.SetAllowedPolicies( { WALKAROUND::WP_SHORTEST } );
+    walkaround.SetAllowedPolicies( { aPolicy } );
 
     aWalk = aOrig;
 
     WALKAROUND::RESULT wr = walkaround.Route( aWalk );
 
-    if( wr.status[ WALKAROUND::WP_SHORTEST ] == WALKAROUND::ST_DONE )
+    if( wr.status[ aPolicy ] == WALKAROUND::ST_DONE )
     {
-        aWalk = wr.lines[ WALKAROUND::WP_SHORTEST ];
+        aWalk = wr.lines[ aPolicy ];
         return true;
     }
 
@@ -515,84 +516,177 @@ bool MULTI_DRAGGER::multidragWalkaround( std::vector<MDRAG_LINE>& aCompletedLine
         preWalkNode->Remove( l.originalLine );
     }
 
-    struct WALK_STATE
+    // The two tracks of a differential pair have to stay next to each other, so they should
+    // pass every obstacle on the same side instead of each picking the way that is shortest
+    // for it.
+    bool isDiffPair = false;
+
+    if( aCompletedLines.size() == 2 && aCompletedLines[0].draggedLine.Net()
+        && m_world->GetRuleResolver() )
     {
-        NODE *node;
-        int totalLength = 0;
-        std::vector<LINE> postWalkLines;
-    bool fail = false;
+        isDiffPair = m_world->GetRuleResolver()->DpCoupledNet( aCompletedLines[0].draggedLine.Net() )
+                     == aCompletedLines[1].draggedLine.Net();
+    }
+
+    // Walking round an obstacle clockwise means passing it on one particular side of the
+    // direction the line runs in, so a line that runs the other way than the first one needs the
+    // opposite winding to end up on the same side.
+    auto runsBackwards = [&]( const MDRAG_LINE& aLine ) -> bool
+    {
+        auto direction = [&]( const MDRAG_LINE& aL ) -> VECTOR2I
+        {
+            const SHAPE_LINE_CHAIN& chain = aL.preDragLine.CLine();
+            int idx = m_dragMode == DM_CORNER ? chain.SegmentCount() - 1 : aL.leaderSegIndex;
+
+            if( idx < 0 || idx >= chain.SegmentCount() )
+                return chain.CLastPoint() - chain.CPoint( 0 );
+
+            return chain.CSegment( idx ).B - chain.CSegment( idx ).A;
+        };
+
+        return direction( aLine ).Dot( direction( aCompletedLines.front() ) ) < 0;
     };
 
-    WALK_STATE walkState[2];
-
-    for( int attempt = 0; attempt < 2; attempt++ )
+    // The things (vias, pads, ends of other tracks) that lie between the two tracks of the pair
+    auto itemsBetween = [&]( NODE* aNode, const LINE& aFirst, const LINE& aSecond )
     {
-        WALK_STATE *state = &walkState[ attempt ];
-        state->node = preWalkNode->Branch();
-        state->postWalkLines.resize( aCompletedLines.size() );
+        SHAPE_LINE_CHAIN area( aFirst.CLine() );
 
-        for( int lidx = 0; lidx < (int) aCompletedLines.size(); lidx++ )
+        area.Append( runsBackwards( aCompletedLines[1] ) ? aSecond.CLine()
+                                                         : aSecond.CLine().Reverse() );
+        area.SetClosed( true );
+
+        std::vector<JOINT*>     joints;
+        std::set<const JOINT*>  between;
+
+        aNode->QueryJoints( area.BBox(), joints, aFirst.Layers() );
+
+        for( const JOINT* jt : joints )
         {
-            MDRAG_LINE& l = aCompletedLines[attempt ? aCompletedLines.size() - 1 - lidx : lidx];
-            LINE walk( l.draggedLine );
+            if( jt->Net() == aFirst.Net() || jt->Net() == aSecond.Net() )
+                continue;
 
-            auto result = tryWalkaround( state->node, l.draggedLine, walk );
+            if( area.PointInside( jt->Pos() ) && !area.PointOnEdge( jt->Pos(), 1 ) )
+                between.insert( jt );
+        }
 
-            PNS_DBG( Dbg(), AddItem, &l.draggedLine, YELLOW, 100000, wxString::Format("dragged lidx=%d attempt=%d dd=%d isPrimary=%d", lidx, attempt, l.dragDist, l.isPrimaryLine?1:0) );
-            PNS_DBG( Dbg(), AddItem, &walk, BLUE, 100000, wxString::Format("walk    lidx=%d attempt=%d", lidx, attempt) );
+        return between;
+    };
 
-            if( result )
-            {
-                state->node->Add( walk );
-                state->totalLength += walk.CLine().Length() - l.draggedLine.CLine().Length();
-                state->postWalkLines[lidx] = walk;
-            }
-            else
-            {
-                state->fail = true;
-                break;
-            }
+    std::set<std::pair<int, int>> betweenBefore;
+
+    if( isDiffPair )
+    {
+        for( const JOINT* jt : itemsBetween( m_world, aCompletedLines[0].originalLine,
+                                             aCompletedLines[1].originalLine ) )
+        {
+            betweenBefore.insert( { jt->Pos().x, jt->Pos().y } );
         }
     }
 
-    std::optional<int> bestAttempt;
-
-    if( !walkState[0].fail && !walkState[1].fail )
+    struct WALK_STATE
     {
-        if ( walkState[0].totalLength < walkState[1].totalLength )
+        NODE*             node = nullptr;
+        int               totalLength = 0;
+        int               splits = 0; // things that got in between the tracks of a diff pair
+        std::vector<LINE> postWalkLines;
+        bool              fail = false;
+    };
+
+    // aSameSide: 0 lets every line pick its own way, 1 and -1 send them all round the same side
+    auto walkAll = [&]( bool aReverseOrder, int aSameSide ) -> WALK_STATE
+    {
+        WALK_STATE state;
+        state.node = preWalkNode->Branch();
+        state.postWalkLines.resize( aCompletedLines.size() );
+
+        for( int n = 0; n < (int) aCompletedLines.size(); n++ )
         {
-            bestAttempt = 0;
+            int         lidx = aReverseOrder ? (int) aCompletedLines.size() - 1 - n : n;
+            MDRAG_LINE& l = aCompletedLines[lidx];
+            LINE        walk( l.draggedLine );
+
+            WALKAROUND::WALK_POLICY policy = WALKAROUND::WP_SHORTEST;
+
+            if( aSameSide )
+            {
+                bool cw = ( aSameSide > 0 ) != runsBackwards( l );
+                policy = cw ? WALKAROUND::WP_CW : WALKAROUND::WP_CCW;
+            }
+
+            bool result = tryWalkaround( state.node, l.draggedLine, walk, policy );
+
+            PNS_DBG( Dbg(), AddItem, &l.draggedLine, YELLOW, 100000, wxString::Format("dragged lidx=%d rev=%d side=%d dd=%d isPrimary=%d", lidx, aReverseOrder?1:0, aSameSide, l.dragDist, l.isPrimaryLine?1:0) );
+            PNS_DBG( Dbg(), AddItem, &walk, BLUE, 100000, wxString::Format("walk    lidx=%d rev=%d side=%d", lidx, aReverseOrder?1:0, aSameSide) );
+
+            if( !result )
+            {
+                state.fail = true;
+                return state;
+            }
+
+            state.node->Add( walk );
+            state.totalLength += walk.CLine().Length() - l.draggedLine.CLine().Length();
+            state.postWalkLines[lidx] = walk;
+        }
+
+        if( isDiffPair )
+        {
+            for( const JOINT* jt : itemsBetween( state.node, state.postWalkLines[0],
+                                                 state.postWalkLines[1] ) )
+            {
+                if( !betweenBefore.contains( { jt->Pos().x, jt->Pos().y } ) )
+                    state.splits++;
+            }
+        }
+
+        return state;
+    };
+
+    std::optional<WALK_STATE> best;
+
+    auto consider = [&]( WALK_STATE aState )
+    {
+        bool better = !aState.fail
+                      && ( !best || std::tie( aState.splits, aState.totalLength )
+                                            < std::tie( best->splits, best->totalLength ) );
+
+        if( better )
+        {
+            if( best )
+                delete best->node;
+
+            best = std::move( aState );
         }
         else
         {
-            bestAttempt = 1;
+            delete aState.node;
         }
-    }
-    else if ( !walkState[0].fail )
+    };
+
+    if( isDiffPair )
     {
-        bestAttempt = 0;
-    }
-    else if ( !walkState[1].fail )
-    {
-        bestAttempt = 1;
+        for( int side : { 1, -1 } )
+        {
+            for( bool reverseOrder : { false, true } )
+                consider( walkAll( reverseOrder, side ) );
+        }
     }
 
-    if( !bestAttempt )
+    // Lines that aren't a pair go their own ways, and so does a pair that can't stay together
+    if( !best || best->splits > 0 )
     {
-        delete walkState[0].node;
-        delete walkState[1].node;
+        for( bool reverseOrder : { true, false } )
+            consider( walkAll( reverseOrder, 0 ) );
+    }
+
+    if( !best )
         return false;
-    }
-    else
-    {
-        for( int lidx = 0; lidx < (int) aCompletedLines.size(); lidx++ )
-        {
-            aCompletedLines[lidx].draggedLine = walkState[ *bestAttempt ].postWalkLines[ lidx ];
-        }
-   
-        m_lastNode = walkState[ *bestAttempt ].node;
-        delete walkState[1 - *bestAttempt].node;
-    }
+
+    for( int lidx = 0; lidx < (int) aCompletedLines.size(); lidx++ )
+        aCompletedLines[lidx].draggedLine = best->postWalkLines[lidx];
+
+    m_lastNode = best->node;
 
     // trip asan for qa
     /*for( auto& l : aCompletedLines )

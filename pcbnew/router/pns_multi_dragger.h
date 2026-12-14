@@ -31,6 +31,7 @@
 #include "pns_itemset.h"
 #include "pns_layerset.h"
 #include "pns_mouse_trail_tracer.h"
+#include "pns_walkaround.h"
 
 namespace PNS {
 
@@ -163,7 +164,7 @@ private:
     bool multidragWalkaround ( std::vector<MDRAG_LINE>& aCompletedLines );
     void restoreLeaderSegments( std::vector<MDRAG_LINE>& aCompletedLines );
     int findNewLeaderSegment( const MDRAG_LINE& aLine ) const;
-    bool tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk );
+    bool tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk, WALKAROUND::WALK_POLICY aPolicy );
     bool isLooseEnd( const LINE& aLine, const VECTOR2I& aP ) const;
 
 
