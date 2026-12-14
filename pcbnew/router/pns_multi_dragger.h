@@ -151,6 +151,11 @@ private:
         int cornerDistance    = 0;
         int leaderSegDistance = 0;
         int mdragIndex        = -1; // index in m_mdragLines, used for identity tracking
+
+        // the first / last point of originalLine isn't attached to anything, so it follows the
+        // segment it ends when that segment is dragged
+        bool looseStart = false;
+        bool looseEnd   = false;
     };
 
     bool multidragMarkObstacles ( std::vector<MDRAG_LINE>& aCompletedLines );
@@ -159,6 +164,7 @@ private:
     void restoreLeaderSegments( std::vector<MDRAG_LINE>& aCompletedLines );
     int findNewLeaderSegment( const MDRAG_LINE& aLine ) const;
     bool tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk );
+    bool isLooseEnd( const LINE& aLine, const VECTOR2I& aP ) const;
 
 
     bool                    m_dragStatus;
