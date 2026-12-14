@@ -185,7 +185,12 @@ public:
 
     bool HasUserDefinedPhysicalConstraint() override { return m_hasUserPhysicalRules; }
 
-    virtual PNS::NET_HANDLE DpCoupledNet( PNS::NET_HANDLE aNet ) override { return nullptr; }
+    virtual PNS::NET_HANDLE DpCoupledNet( PNS::NET_HANDLE aNet ) override
+    {
+        auto it = m_dpCoupledNets.find( aNet );
+        return it == m_dpCoupledNets.end() ? nullptr : it->second;
+    }
+
     virtual int DpNetPolarity( PNS::NET_HANDLE aNet ) override { return -1; }
 
     virtual bool DpNetPair( const PNS::ITEM* aItem, PNS::NET_HANDLE& aNetP,
@@ -313,6 +318,7 @@ public:
     }
 
     int  m_defaultClearance = 200000;
+    std::map<PNS::NET_HANDLE, PNS::NET_HANDLE> m_dpCoupledNets;
     int  m_defaultHole2Hole = 220000;
     int  m_defaultHole2Copper = 210000;
     int  m_defaultPhysicalClearance = 0;     // 0 means "rule does not match this pair"
@@ -1914,6 +1920,120 @@ BOOST_FIXTURE_TEST_CASE( PNSMultiDragMovesLooseTrackEnd, PNS_TEST_FIXTURE )
 
             BOOST_REQUIRE( atPad );
             BOOST_CHECK_EQUAL( atPad->LinkCount( PNS::ITEM::SEGMENT_T ), 1 );
+
+            world->KillChildren();
+        }
+    }
+}
+
+
+// The two tracks of a differential pair dragged together across a via in walkaround mode.  They
+// have to pass the via on the same side, whatever the cursor position, instead of one going round it on the left
+// and the other on the right.
+BOOST_FIXTURE_TEST_CASE( PNSMultiDragWalksAroundAsBundle, PNS_TEST_FIXTURE )
+{
+    const PNS::NET_HANDLE net1 = (PNS::NET_HANDLE) 1;
+    const PNS::NET_HANDLE net2 = (PNS::NET_HANDLE) 2;
+    const PNS::NET_HANDLE net3 = (PNS::NET_HANDLE) 3;
+
+    const VECTOR2I viaPos( 2000000, 0 );
+    const int      pitch = 500000;
+
+    m_ruleResolver.m_defaultClearance = 100000;
+    m_ruleResolver.m_dpCoupledNets[net1] = net2;
+    m_ruleResolver.m_dpCoupledNets[net2] = net1;
+
+    PNS::ROUTING_SETTINGS settings( nullptr, "" );
+    settings.SetMode( PNS::RM_Walkaround );
+    m_router->LoadSettings( &settings );
+
+    std::unique_ptr<PNS::NODE> world( new PNS::NODE );
+    world->SetMaxClearance( 10000000 );
+    world->SetRuleResolver( &m_ruleResolver );
+
+    PNS::VIA* via = new PNS::VIA( viaPos, PNS_LAYER_RANGE( F_Cu, B_Cu ), 600000, 300000 );
+    via->SetNet( net3 );
+    world->AddRaw( via );
+
+    // Both tracks come in diagonally, run down in parallel and leave diagonally again
+    auto addTrack = [&]( int aX, PNS::NET_HANDLE aNet )
+    {
+        const VECTOR2I pts[] = { VECTOR2I( aX - 3000000, -13000000 ), VECTOR2I( aX, -10000000 ),
+                                 VECTOR2I( aX, 10000000 ), VECTOR2I( aX - 3000000, 13000000 ) };
+        PNS::SEGMENT*  middle = nullptr;
+
+        for( int i = 0; i < 3; i++ )
+        {
+            PNS::SEGMENT* seg = new PNS::SEGMENT( SEG( pts[i], pts[i + 1] ), aNet );
+            seg->SetWidth( 200000 );
+            seg->SetLayers( PNS_LAYER_RANGE( F_Cu ) );
+            world->AddRaw( seg );
+
+            if( i == 1 )
+                middle = seg;
+        }
+
+        return middle;
+    };
+
+    PNS::ITEM_SET items;
+    items.Add( addTrack( 0, net1 ) );
+    items.Add( addTrack( pitch, net2 ) );
+
+    // Where a track crosses the horizontal line through the via: -1 left of it, 1 right of it,
+    // 0 when it's on both sides or doesn't get there
+    auto sideOfVia = [&]( PNS::NODE* aNode, PNS::NET_HANDLE aNet )
+    {
+        std::set<PNS::ITEM*> netItems;
+        aNode->AllItemsInNet( aNet, netItems );
+
+        int side = 0;
+        int crossings = 0;
+
+        for( PNS::ITEM* item : netItems )
+        {
+            if( !item->OfKind( PNS::ITEM::SEGMENT_T ) )
+                continue;
+
+            const SEG seg = static_cast<PNS::SEGMENT*>( item )->Seg();
+
+            if( std::min( seg.A.y, seg.B.y ) > viaPos.y || std::max( seg.A.y, seg.B.y ) < viaPos.y )
+                continue;
+
+            for( const VECTOR2I& pt : { seg.A, seg.B } )
+            {
+                crossings++;
+                side += pt.x < viaPos.x ? -1 : 1;
+            }
+        }
+
+        if( crossings == 0 || std::abs( side ) != crossings )
+            return 0;
+
+        return side < 0 ? -1 : 1;
+    };
+
+    const VECTOR2I grab( 0, 5000000 );
+
+    // Move the first track from well left of the via to well right of it
+    for( int x = 500000; x <= 3500000; x += 50000 )
+    {
+        BOOST_TEST_CONTEXT( "cursor at x = " << x )
+        {
+            PNS::MULTI_DRAGGER dragger( m_router );
+            dragger.SetWorld( world.get() );
+
+            BOOST_REQUIRE( dragger.Start( grab, items ) );
+            BOOST_REQUIRE( dragger.Drag( grab + VECTOR2I( x, 0 ) ) );
+
+            PNS::NODE* node = dragger.CurrentNode();
+            BOOST_REQUIRE( node );
+
+            const int side1 = sideOfVia( node, net1 );
+            const int side2 = sideOfVia( node, net2 );
+
+            BOOST_CHECK_NE( side1, 0 );
+            BOOST_CHECK_EQUAL( side1, side2 );
 
             world->KillChildren();
         }
