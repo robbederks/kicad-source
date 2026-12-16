@@ -345,6 +345,10 @@ enum GAL_LAYER_ID: int
     LAYER_CLEARANCE_START,
     LAYER_CLEARANCE_END = LAYER_CLEARANCE_START + PCB_LAYER_ID_COUNT,
 
+    /// Virtual layers for the borders of translucent tracks on a given copper layer.
+    LAYER_TRACK_BORDER_START,
+    LAYER_TRACK_BORDER_END = LAYER_TRACK_BORDER_START + PCB_LAYER_ID_COUNT,
+
     /// Virtual layers for background images per board layer.
     LAYER_BITMAP_START,
     LAYER_BITMAP_END = LAYER_BITMAP_START + PCB_LAYER_ID_COUNT,
@@ -369,6 +373,7 @@ enum GAL_LAYER_ID: int
 #define PAD_COPPER_LAYER_FOR( boardLayer ) ( LAYER_PAD_COPPER_START + boardLayer )
 #define VIA_COPPER_LAYER_FOR( boardLayer ) ( LAYER_VIA_COPPER_START + boardLayer )
 #define CLEARANCE_LAYER_FOR( boardLayer ) ( LAYER_CLEARANCE_START + boardLayer )
+#define TRACK_BORDER_LAYER_FOR( boardLayer ) ( LAYER_TRACK_BORDER_START + boardLayer )
 #define POINT_LAYER_FOR( boardLayer ) ( LAYER_POINT_START + boardLayer )
 
 constexpr int GAL_LAYER_ID_COUNT = GAL_LAYER_ID_END - GAL_LAYER_ID_START;
@@ -893,6 +898,12 @@ inline bool IsViaCopperLayer( int aLayer )
 inline bool IsClearanceLayer( int aLayer )
 {
     return aLayer >= LAYER_CLEARANCE_START && aLayer <= LAYER_CLEARANCE_END;
+}
+
+
+inline bool IsTrackBorderLayer( int aLayer )
+{
+    return aLayer >= LAYER_TRACK_BORDER_START && aLayer <= LAYER_TRACK_BORDER_END;
 }
 
 

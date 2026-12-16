@@ -109,6 +109,8 @@ public:
 
     bool GetShowPageLimits() const override;
 
+    double GetTrackOpacity() const { return m_trackOpacity; }
+
     inline bool IsBackgroundDark() const override
     {
         auto it = m_layerColors.find( LAYER_PCB_BACKGROUND );

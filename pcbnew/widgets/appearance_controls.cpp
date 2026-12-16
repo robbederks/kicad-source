@@ -3224,6 +3224,7 @@ void APPEARANCE_CONTROLS::OnColorSwatchChanged( wxCommandEvent& aEvent )
         view->UpdateLayerColor( VIA_COPPER_LAYER_FOR( layer ) );
         view->UpdateLayerColor( PAD_COPPER_LAYER_FOR( layer ) );
         view->UpdateLayerColor( CLEARANCE_LAYER_FOR( layer ) );
+        view->UpdateLayerColor( TRACK_BORDER_LAYER_FOR( layer ) );
     }
 
     // Update the bitmap of the layer box

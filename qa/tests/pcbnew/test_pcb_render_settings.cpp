@@ -111,6 +111,36 @@ BOOST_AUTO_TEST_CASE( AllPointLayersMapToLayerPoints )
 }
 
 
+/**
+ * The border of a track has the color of the track, and is more opaque than the track unless that
+ * is fully opaque or fully transparent.
+ */
+BOOST_AUTO_TEST_CASE( TrackBorderFollowsTrackColor )
+{
+    PCB_TRACK track( nullptr );
+    track.SetLayer( In1_Cu );
+
+    PCB_DISPLAY_OPTIONS options;
+
+    for( double opacity : { 1.0, 0.5, 0.0 } )
+    {
+        options.m_TrackOpacity = opacity;
+        m_settings.LoadDisplayOptions( options );
+
+        KIGFX::COLOR4D border = m_settings.GetColor( &track, TRACK_BORDER_LAYER_FOR( In1_Cu ) );
+
+        KIGFX::COLOR4D fill = m_settings.GetColor( &track, In1_Cu );
+
+        BOOST_CHECK( border.WithAlpha( 1.0 ) == fill.WithAlpha( 1.0 ) );
+
+        if( opacity == 0.5 )
+            BOOST_CHECK_GT( border.a, fill.a );
+        else
+            BOOST_CHECK_EQUAL( border.a, fill.a );
+    }
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()
 
 
@@ -328,3 +358,43 @@ BOOST_AUTO_TEST_CASE( BackdrilledPadKeepsIndicatorColours )
 
 
 BOOST_AUTO_TEST_SUITE_END()
+
+
+/**
+ * Track borders are only there for translucent tracks, and only when zoomed in far enough.
+ */
+BOOST_AUTO_TEST_CASE( TrackBorderOnlyOnTranslucentTracks )
+{
+    KIGFX::GAL_DISPLAY_OPTIONS galOptions;
+    RECORDING_GAL              gal( galOptions );
+    KIGFX::PCB_VIEW            view;
+    KIGFX::PCB_PAINTER         painter( &gal, FRAME_PCB_EDITOR );
+
+    view.SetGAL( &gal );
+    view.SetPainter( &painter );
+    view.SetLayerVisible( LAYER_TRACKS, true );
+
+    PCB_TRACK track( nullptr );
+    track.SetLayer( F_Cu );
+    track.SetEnd( VECTOR2I( pcbIUScale.mmToIU( 10 ), 0 ) );
+    track.SetWidth( pcbIUScale.mmToIU( 0.5 ) );
+
+    const int    border = TRACK_BORDER_LAYER_FOR( F_Cu );
+    const double hidden = std::numeric_limits<double>::max(); // VIEW_ITEM::LOD_HIDE
+
+    std::vector<int> layers = track.ViewGetLayers();
+    BOOST_CHECK( std::find( layers.begin(), layers.end(), border ) != layers.end() );
+
+    PCB_DISPLAY_OPTIONS options;
+
+    options.m_TrackOpacity = 1.0;
+    painter.GetSettings()->LoadDisplayOptions( options );
+    BOOST_CHECK_EQUAL( track.ViewGetLOD( border, &view ), hidden );
+
+    options.m_TrackOpacity = 0.5;
+    painter.GetSettings()->LoadDisplayOptions( options );
+
+    const double lod = track.ViewGetLOD( border, &view );
+    BOOST_CHECK_GT( lod, 0.0 );
+    BOOST_CHECK_LT( lod, hidden );
+}
