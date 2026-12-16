@@ -2072,6 +2072,7 @@ std::vector<int> PCB_TRACK::ViewGetLayers() const
         layer,
         GetNetnameLayer( layer ),
         LAYER_CLEARANCE_START + layer,
+        TRACK_BORDER_LAYER_FOR( layer ),
     };
 
     layers.reserve( 6 );
@@ -2129,6 +2130,16 @@ double PCB_TRACK::ViewGetLOD( int aLayer, const KIGFX::VIEW* aView ) const
 
         // Netnames will be shown only if zoom is appropriate
         return lodScaleForThreshold( aView, m_width, pcbIUScale.mmToIU( 4.0 ) );
+    }
+
+    if( IsTrackBorderLayer( aLayer ) )
+    {
+        // Borders tell translucent tracks apart; on opaque ones they couldn't be seen anyway
+        if( renderSettings->GetTrackOpacity() >= 1.0 )
+            return LOD_HIDE;
+
+        // Hide them when the track is so thin on screen that they would cover all of it
+        return lodScaleForThreshold( aView, m_width, pcbIUScale.mmToIU( 1.0 ) );
     }
 
     if( aLayer == LAYER_LOCKED_ITEM_SHADOW )

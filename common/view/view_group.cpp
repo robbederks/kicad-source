@@ -177,6 +177,10 @@ void VIEW_GROUP::ViewDraw( int aLayer, VIEW* aView ) const
         {
             draw = aView->IsLayerVisible( layer - LAYER_CLEARANCE_START );
         }
+        else if( IsTrackBorderLayer( layer ) )
+        {
+            draw = aView->IsLayerVisible( layer - LAYER_TRACK_BORDER_START );
+        }
         else if( IsPointsLayer( layer ) )
         {
             draw = aView->IsLayerVisible( layer - LAYER_POINT_START );

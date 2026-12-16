@@ -291,6 +291,8 @@ COLOR4D PCB_RENDER_SETTINGS::GetColor( const BOARD_ITEM* aItem, int aLayer ) con
         aLayer = aLayer - LAYER_VIA_COPPER_START;
     else if( IsClearanceLayer( aLayer ) )
         aLayer = aLayer - LAYER_CLEARANCE_START;
+    else if( IsTrackBorderLayer( aLayer ) )
+        aLayer = aLayer - LAYER_TRACK_BORDER_START;
 
     // Use via "golden copper" hole color for pad hole walls for contrast
     else if( aLayer == LAYER_PAD_HOLEWALLS )
@@ -565,7 +567,9 @@ COLOR4D PCB_RENDER_SETTINGS::GetColor( const BOARD_ITEM* aItem, int aLayer ) con
     }
 
     // Apply per-type opacity overrides
-    if( aItem->Type() == PCB_TRACE_T || aItem->Type() == PCB_ARC_T )
+    if( IsTrackBorderLayer( originalLayer ) )
+        color.a *= std::sqrt( m_trackOpacity ); // a bit more opaque than the track itself
+    else if( aItem->Type() == PCB_TRACE_T || aItem->Type() == PCB_ARC_T )
         color.a *= m_trackOpacity;
     else if( aItem->Type() == PCB_VIA_T )
         color.a *= m_viaOpacity;
@@ -854,6 +858,19 @@ void PCB_PAINTER::draw( const PCB_TRACK* aTrack, int aLayer )
 
         m_gal->DrawSegment( start, end, track_width );
     }
+    else if( IsTrackBorderLayer( aLayer ) )
+    {
+        // Nothing to add if tracks are drawn as outlines already
+        if( pcbconfig() && !pcbconfig()->m_Display.m_DisplayPcbTrackFill )
+            return;
+
+        // A hairline along the edge, like the one around zones
+        m_gal->SetStrokeColor( color );
+        m_gal->SetIsStroke( true );
+        m_gal->SetIsFill( false );
+        m_gal->SetLineWidth( m_pcbSettings.m_outlineWidth );
+        m_gal->DrawSegment( start, end, track_width );
+    }
 
     // Clearance lines
     if( IsClearanceLayer( aLayer ) && pcbconfig()
@@ -1017,6 +1034,18 @@ void PCB_PAINTER::draw( const PCB_ARC* aArc, int aLayer )
         if( aLayer == LAYER_LOCKED_ITEM_SHADOW )
             width = width + m_lockedShadowMargin;
 
+        m_gal->DrawArcSegment( center, radius, start_angle, angle, width, m_maxError );
+    }
+    else if( IsTrackBorderLayer( aLayer ) )
+    {
+        // See draw( const PCB_TRACK*, int )
+        if( pcbconfig() && !pcbconfig()->m_Display.m_DisplayPcbTrackFill )
+            return;
+
+        m_gal->SetStrokeColor( color );
+        m_gal->SetIsStroke( true );
+        m_gal->SetIsFill( false );
+        m_gal->SetLineWidth( m_pcbSettings.m_outlineWidth );
         m_gal->DrawArcSegment( center, radius, start_angle, angle, width, m_maxError );
     }
 
