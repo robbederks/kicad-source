@@ -79,10 +79,14 @@ const SHAPE_LINE_CHAIN ArcHull( const SHAPE_ARC& aArc, int aClearance, int aWalk
                               2.0 * ( 1.0 - M_SQRT1_2 ) * ( r + cl ) );
     }
 
-    int d = aArc.GetWidth() / 2 + cl + SHAPE_ARC::DefaultAccuracyForPCB();
+    // The hull is built around a polyline that cuts inside the arc by up to its approximation
+    // error, so the hull has to be expanded by (at least) that much to keep the clearance.
+    const int maxError = SHAPE_ARC::DefaultAccuracyForPCB();
+
+    int d = aArc.GetWidth() / 2 + cl + maxError;
     int x = (int) ( 2.0 / ( 1.0 + M_SQRT2 ) * d ) / 2;
 
-    auto line = aArc.ConvertToPolyline( ARC_LOW_DEF );
+    auto line = aArc.ConvertToPolyline( maxError );
 
     SHAPE_LINE_CHAIN s;
     s.SetClosed( true );

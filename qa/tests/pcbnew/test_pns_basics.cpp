@@ -2039,3 +2039,96 @@ BOOST_FIXTURE_TEST_CASE( PNSMultiDragWalksAroundAsBundle, PNS_TEST_FIXTURE )
         }
     }
 }
+
+
+namespace
+{
+// A single arc track of another net
+class ARC_TRACK_IFACE : public MOCK_PNS_KICAD_IFACE
+{
+public:
+    ARC_TRACK_IFACE( PNS_TEST_FIXTURE* aFixture, const SHAPE_ARC& aArc ) :
+            MOCK_PNS_KICAD_IFACE( aFixture ),
+            m_arc( aArc )
+    {
+    }
+
+    void SyncWorld( PNS::NODE* aWorld ) override
+    {
+        aWorld->SetMaxClearance( 10000000 );
+        aWorld->SetRuleResolver( GetRuleResolver() );
+
+        auto arc = std::make_unique<PNS::ARC>( m_arc, (PNS::NET_HANDLE) 2 );
+        arc->SetLayers( PNS_LAYER_RANGE( F_Cu ) );
+        aWorld->Add( std::move( arc ) );
+    }
+
+private:
+    SHAPE_ARC m_arc;
+};
+} // namespace
+
+
+// A track routed in walkaround mode past an arc has to reach the cursor wherever there is room
+// for it, and has to keep its clearance to the arc on the way.
+BOOST_FIXTURE_TEST_CASE( PNSWalkaroundReachesCursorPastArc, PNS_TEST_FIXTURE )
+{
+    const int width = 200000;
+    const int clearance = 200000;
+    const int radius = 3000000;
+
+    // A quarter circle around the origin, bulging towards -y
+    VECTOR2I p0( -radius, 0 );
+    RotatePoint( p0, -ANGLE_45 );
+
+    SHAPE_ARC arc( VECTOR2I( 0, 0 ), p0, ANGLE_90, width );
+    BOOST_REQUIRE_LT( arc.GetArcMid().y, -radius + 10 );
+
+    ARC_TRACK_IFACE       iface( this, arc );
+    PNS::ROUTING_SETTINGS settings( nullptr, "" );
+    PNS::SIZES_SETTINGS   sizes;
+
+    settings.SetMode( PNS::RM_Walkaround );
+    m_router->SetInterface( &iface );
+    m_router->LoadSettings( &settings );
+    m_router->SetMode( PNS::PNS_MODE_ROUTE_SINGLE );
+
+    sizes.SetTrackWidth( width );
+    sizes.SetBoardMinTrackWidth( 100000 );
+    m_router->UpdateSizes( sizes );
+
+    m_ruleResolver.m_defaultClearance = clearance;
+    m_router->SyncWorld();
+
+    int reachable = 0;
+
+    for( int y = -3600000; y <= 600000; y += 100000 )
+    {
+        BOOST_REQUIRE( m_router->StartRouting( VECTOR2I( -6000000, y ), nullptr, F_Cu ) );
+
+        for( int x = -5500000; x <= 6000000; x += 250000 )
+        {
+            const VECTOR2I cursor( x, y );
+            m_router->Move( cursor, nullptr );
+
+            BOOST_TEST_CONTEXT( "cursor at " << x << ", " << y )
+            {
+                // Leave some room for the walkaround path not following the arc exactly
+                if( !arc.Collide( SEG( cursor, cursor ), clearance + width / 2 + 20000 ) )
+                {
+                    reachable++;
+                    BOOST_CHECK_EQUAL( m_router->Placer()->CurrentEnd(), cursor );
+                }
+
+                const PNS::LINE trace = static_cast<PNS::LINE_PLACER*>( m_router->Placer() )->Trace();
+
+                for( int i = 0; i < trace.SegmentCount(); i++ )
+                    BOOST_CHECK( !arc.Collide( trace.CSegment( i ), clearance + width / 2 - 10 ) );
+            }
+        }
+
+        m_router->StopRouting();
+    }
+
+    BOOST_CHECK_GT( reachable, 1000 );
+}
