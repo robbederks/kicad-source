@@ -23,9 +23,12 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
+
 #include <geometry/shape_arc.h>
 #include <geometry/shape_line_chain.h>
 #include <router/pns_line.h>
+#include <router/pns_utils.h>
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
@@ -120,5 +123,45 @@ BOOST_AUTO_TEST_CASE( ArclessLineIsUnaffected )
     BOOST_CHECK( path.CPoint( -1 ) == original.CPoint( -1 ) );
 }
 
+
+// A track whose centre line follows the hull of an arc must not get closer to it than the clearance
+BOOST_AUTO_TEST_CASE( ArcHullKeepsClearance )
+{
+    const int arcWidth = 200000;
+    const int clearance = 200000;
+    const int trackWidth = 200000;
+    const int minDistance = arcWidth / 2 + clearance + trackWidth / 2;
+
+    for( int radius : { 500000, 1000000, 3000000, 10000000 } )
+    {
+        for( int sweep : { 20, 45, 90, 135, 170, -90 } )
+        {
+            for( int start = 0; start < 360; start += 35 )
+            {
+                VECTOR2I p0( radius, 0 );
+                RotatePoint( p0, EDA_ANGLE( start, DEGREES_T ) );
+
+                SHAPE_ARC        arc( VECTOR2I( 0, 0 ), p0, EDA_ANGLE( sweep, DEGREES_T ), arcWidth );
+                SHAPE_LINE_CHAIN hull = PNS::ArcHull( arc, clearance, trackWidth );
+                int              distance = std::numeric_limits<int>::max();
+
+                for( int i = 0; i <= 500; i++ )
+                {
+                    VECTOR2I pt = arc.GetP0();
+                    RotatePoint( pt, arc.GetCenter(), -arc.GetCentralAngle() * ( i / 500.0 ) );
+
+                    for( int j = 0; j < hull.SegmentCount(); j++ )
+                        distance = std::min( distance, hull.CSegment( j ).Distance( pt ) );
+                }
+
+                BOOST_TEST_CONTEXT( "radius " << radius << " sweep " << sweep << " start " << start )
+                {
+                    BOOST_CHECK_GE( distance, minDistance );
+                    BOOST_CHECK_LE( distance, minDistance + SHAPE_ARC::DefaultAccuracyForPCB() );
+                }
+            }
+        }
+    }
+}
 
 BOOST_AUTO_TEST_SUITE_END()
