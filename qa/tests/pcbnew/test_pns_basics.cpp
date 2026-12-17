@@ -2132,3 +2132,222 @@ BOOST_FIXTURE_TEST_CASE( PNSWalkaroundReachesCursorPastArc, PNS_TEST_FIXTURE )
 
     BOOST_CHECK_GT( reachable, 1000 );
 }
+
+
+namespace
+{
+// A vertical track and a via of two other nets, on either side of where the tests put their via
+class VIA_NEIGHBOURS_IFACE : public MOCK_PNS_KICAD_IFACE
+{
+public:
+    static constexpr int TRACK_X = 1000000;
+    static constexpr int TRACK_WIDTH = 100000;
+    static constexpr int VIA_X = -1000000;
+    static constexpr int VIA_DIAMETER = 250000;
+    static constexpr int VIA_DRILL = 150000;
+
+    // Router layers, which unlike the board ones are numbered from top to bottom
+    static constexpr int TOP = 0;
+    static constexpr int BOTTOM = 1;
+
+    VIA_NEIGHBOURS_IFACE( PNS_TEST_FIXTURE* aFixture ) :
+            MOCK_PNS_KICAD_IFACE( aFixture )
+    {
+        SetBoard( &m_twoLayerBoard );
+    }
+
+    void SyncWorld( PNS::NODE* aWorld ) override
+    {
+        aWorld->SetMaxClearance( 10000000 );
+        aWorld->SetRuleResolver( GetRuleResolver() );
+
+        auto track = std::make_unique<PNS::SEGMENT>( SEG( VECTOR2I( TRACK_X, -5000000 ), VECTOR2I( TRACK_X, 5000000 ) ),
+                                                     (PNS::NET_HANDLE) 2 );
+        track->SetWidth( TRACK_WIDTH );
+        track->SetLayers( PNS_LAYER_RANGE( BOTTOM ) );
+        aWorld->Add( std::move( track ) );
+
+        aWorld->Add( std::make_unique<PNS::VIA>( VECTOR2I( VIA_X, 0 ), PNS_LAYER_RANGE( TOP, BOTTOM ), VIA_DIAMETER,
+                                                 VIA_DRILL, (PNS::NET_HANDLE) 3 ) );
+    }
+
+private:
+    BOARD m_twoLayerBoard;
+};
+
+
+// Copper and hole clearances to test with; which of the two decides how close a via can get
+// depends on the pair.
+struct VIA_CLEARANCES
+{
+    int copper;
+    int holeToCopper;
+    int holeToHole;
+
+    int TrackDistance() const
+    {
+        using N = VIA_NEIGHBOURS_IFACE;
+        return N::TRACK_WIDTH / 2 + std::max( N::VIA_DIAMETER / 2 + copper, N::VIA_DRILL / 2 + holeToCopper );
+    }
+
+    int ViaDistance() const
+    {
+        using N = VIA_NEIGHBOURS_IFACE;
+        return std::max( { N::VIA_DIAMETER + copper, N::VIA_DIAMETER / 2 + N::VIA_DRILL / 2 + holeToCopper,
+                           N::VIA_DRILL + holeToHole } );
+    }
+};
+
+const std::vector<VIA_CLEARANCES> viaClearances = { { 200000, 200000, 200000 },     // copper decides
+                                                    { 90000, 200000, 200000 },      // hole to copper
+                                                    { 90000, 200000, 450000 } };    // and hole to hole
+} // namespace
+
+
+// A via dragged in walkaround mode to where it's too close to something has to slide along it, also
+// when it's only the hole that is too close, instead of staying behind.
+BOOST_FIXTURE_TEST_CASE( PNSDragViaSlidesAtHoleClearance, PNS_TEST_FIXTURE )
+{
+    using NEIGHBOURS = VIA_NEIGHBOURS_IFACE;
+
+    for( const VIA_CLEARANCES& cl : viaClearances )
+    {
+        BOOST_TEST_CONTEXT( "clearances " << cl.copper << " " << cl.holeToCopper << " " << cl.holeToHole )
+        {
+            VIA_NEIGHBOURS_IFACE  iface( this );
+            PNS::ROUTING_SETTINGS settings( nullptr, "" );
+
+            settings.SetMode( PNS::RM_Walkaround );
+            m_router->SetInterface( &iface );
+            m_router->LoadSettings( &settings );
+
+            m_ruleResolver.m_defaultClearance = cl.copper;
+            m_ruleResolver.m_defaultHole2Copper = cl.holeToCopper;
+            m_ruleResolver.m_defaultHole2Hole = cl.holeToHole;
+
+            std::unique_ptr<PNS::NODE> world( new PNS::NODE );
+            iface.SyncWorld( world.get() );
+
+            PNS::VIA* via = new PNS::VIA( VECTOR2I( 0, 0 ), PNS_LAYER_RANGE( NEIGHBOURS::TOP, NEIGHBOURS::BOTTOM ),
+                                          NEIGHBOURS::VIA_DIAMETER, NEIGHBOURS::VIA_DRILL,
+                                          (PNS::NET_HANDLE) 1 );
+            world->AddRaw( via );
+
+            PNS::ITEM_SET items;
+            items.Add( via );
+
+            PNS::DRAGGER dragger( m_router );
+            dragger.SetWorld( world.get() );
+            dragger.SetMode( PNS::DM_VIA );
+
+            BOOST_REQUIRE( dragger.Start( VECTOR2I( 0, 0 ), items ) );
+            BOOST_REQUIRE( dragger.Drag( VECTOR2I( 0, 0 ) ) );
+
+            auto dragTo = [&]( const VECTOR2I& aCursor )
+            {
+                BOOST_CHECK( dragger.Drag( aCursor ) );
+
+                std::set<PNS::ITEM*> netItems;
+                dragger.CurrentNode()->AllItemsInNet( (PNS::NET_HANDLE) 1, netItems );
+
+                // The hole of the via is in there too
+                auto it = std::find_if( netItems.begin(), netItems.end(),
+                                        []( const PNS::ITEM* aItem )
+                                        {
+                                            return aItem->OfKind( PNS::ITEM::VIA_T );
+                                        } );
+
+                BOOST_REQUIRE( it != netItems.end() );
+                return ( *it )->Anchor( 0 );
+            };
+
+            // Along the track, from where the via just fits to well into the clearance area
+            const int trackLimit = NEIGHBOURS::TRACK_X - cl.TrackDistance();
+
+            for( int over = 0; over <= 250000; over += 10000 )
+            {
+                BOOST_TEST_CONTEXT( "cursor " << over << " too close to the track" )
+                {
+                    const int y = 500000 + over;
+                    VECTOR2I  pos = dragTo( VECTOR2I( trackLimit + over, y ) );
+
+                    BOOST_CHECK_LE( std::abs( pos.x - trackLimit ), 10 );
+                    BOOST_CHECK_LE( std::abs( pos.y - y ), 10 );
+                }
+            }
+
+            // Towards the other via
+            const int viaLimit = NEIGHBOURS::VIA_X + cl.ViaDistance();
+
+            for( int over = 0; over <= 300000; over += 10000 )
+            {
+                BOOST_TEST_CONTEXT( "cursor " << over << " too close to the via" )
+                {
+                    VECTOR2I pos = dragTo( VECTOR2I( viaLimit - over, 0 ) );
+
+                    BOOST_CHECK_LE( std::abs( pos.x - viaLimit ), 10 );
+                    BOOST_CHECK_LE( std::abs( pos.y ), 10 );
+                }
+            }
+
+            world->KillChildren();
+            m_router->SetInterface( m_iface );
+        }
+    }
+}
+
+
+// The same for a via placed at the end of the track being routed
+BOOST_FIXTURE_TEST_CASE( PNSPlaceViaAtHoleClearance, PNS_TEST_FIXTURE )
+{
+    using NEIGHBOURS = VIA_NEIGHBOURS_IFACE;
+
+    for( const VIA_CLEARANCES& cl : viaClearances )
+    {
+        BOOST_TEST_CONTEXT( "clearances " << cl.copper << " " << cl.holeToCopper << " " << cl.holeToHole )
+        {
+            VIA_NEIGHBOURS_IFACE  iface( this );
+            PNS::ROUTING_SETTINGS settings( nullptr, "" );
+            PNS::SIZES_SETTINGS   sizes;
+
+            settings.SetMode( PNS::RM_Walkaround );
+            m_router->SetInterface( &iface );
+            m_router->LoadSettings( &settings );
+            m_router->SetMode( PNS::PNS_MODE_ROUTE_SINGLE );
+
+            sizes.SetTrackWidth( NEIGHBOURS::TRACK_WIDTH );
+            sizes.SetBoardMinTrackWidth( NEIGHBOURS::TRACK_WIDTH );
+            sizes.SetViaDiameter( NEIGHBOURS::VIA_DIAMETER );
+            sizes.SetViaDrill( NEIGHBOURS::VIA_DRILL );
+            m_router->UpdateSizes( sizes );
+
+            m_ruleResolver.m_defaultClearance = cl.copper;
+            m_ruleResolver.m_defaultHole2Copper = cl.holeToCopper;
+            m_ruleResolver.m_defaultHole2Hole = cl.holeToHole;
+            m_router->SyncWorld();
+
+            BOOST_REQUIRE( m_router->StartRouting( VECTOR2I( 0, -2000000 ), nullptr, NEIGHBOURS::TOP ) );
+            m_router->ToggleViaPlacement();
+
+            const int trackLimit = NEIGHBOURS::TRACK_X - cl.TrackDistance();
+
+            for( int over = 0; over <= 250000; over += 10000 )
+            {
+                BOOST_TEST_CONTEXT( "cursor " << over << " too close to the track" )
+                {
+                    const VECTOR2I cursor( trackLimit + over, 500000 + over );
+                    BOOST_CHECK( m_router->Move( cursor, nullptr ) );
+
+                    const PNS::LINE trace = static_cast<PNS::LINE_PLACER*>( m_router->Placer() )->Trace();
+                    BOOST_REQUIRE( trace.EndsWithVia() );
+
+                    BOOST_CHECK_LE( std::abs( trace.Via().Pos().x - trackLimit ), 10 );
+                    BOOST_CHECK_LE( std::abs( trace.Via().Pos().y - cursor.y ), 10 );
+                }
+            }
+
+            m_router->StopRouting();
+            m_router->SetInterface( m_iface );
+        }
+    }
+}

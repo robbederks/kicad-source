@@ -136,6 +136,25 @@ bool VIA::PushoutForce( NODE* aNode, const ITEM* aOther, VECTOR2I& aForce )
             aForce = elementForce;
     }
 
+    // The hole has clearances of its own, which can reach further than the ones of the copper
+    if( HasHole() )
+    {
+        int holeClearance = aNode->GetClearance( Hole(), aOther, false );
+
+        if( holeClearance >= 0 )
+        {
+            for( int layer : Hole()->RelevantShapeLayers( aOther ) )
+            {
+                VECTOR2I holeForce;
+
+                aOther->Shape( layer )->Collide( Hole()->Shape( layer ), holeClearance, &holeForce );
+
+                if( holeForce.SquaredEuclideanNorm() > aForce.SquaredEuclideanNorm() )
+                    aForce = holeForce;
+            }
+        }
+    }
+
     return ( aForce != VECTOR2I( 0, 0 ) );
 }
 
